@@ -3254,11 +3254,14 @@ const getFourthSundayOfMonth = () => {
 const isWarGuessActivityOpen = computed(() => {
   const now = new Date();
 
-  // 手动修正：2026年3月1日开放
+  // 手动修正：2026年3月1日、2026年11月29日开放
   if (
-    now.getFullYear() === 2026 &&
-    now.getMonth() === 2 &&
-    now.getDate() === 1
+    (now.getFullYear() === 2026 &&
+      now.getMonth() === 2 &&
+      now.getDate() === 1) ||
+    (now.getFullYear() === 2026 &&
+      now.getMonth() === 10 &&
+      now.getDate() === 29)
   ) {
     const hour = now.getHours();
     const minute = now.getMinutes();
