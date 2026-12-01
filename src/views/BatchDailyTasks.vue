@@ -653,10 +653,10 @@
                 </n-button>
                 <n-button
                   size="small"
-                  @click="legionStoreBuySkinCoins"
+                  @click="legionStoreBuyWhiteJade"
                   :disabled="isRunning || selectedTokens.length === 0"
                 >
-                  一键购买俱乐部5皮肤币
+                  一键购买俱乐部白玉
                 </n-button>
               </n-space>
             </n-tab-pane>
@@ -3822,6 +3822,7 @@ const taskGroupDefinitions = [
       "batchRecruit",
       "batchRedeemCodes",
       "legion_storebuygoods",
+      "legionStoreBuyWhiteJade",
     ],
   },
   {
@@ -4714,6 +4715,7 @@ function getScheduledTask(taskName) {
     batchClaimFreeEnergy,
     skinChallenge,
     legion_storebuygoods,
+    legionStoreBuyWhiteJade,
     store_syncpurchaseconfig,
     store_purchase,
     collection_claimfreereward,
@@ -6181,7 +6183,7 @@ const { batcharenafight, batchTopUpFish, batchTopUpArena } = tasksArena;
 const tasksStore = createTasksStore(createTaskDeps());
 const {
   legion_storebuygoods,
-  legionStoreBuySkinCoins,
+  legionStoreBuyWhiteJade,
   store_syncpurchaseconfig,
   store_purchase,
   collection_claimfreereward,
