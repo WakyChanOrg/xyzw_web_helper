@@ -1,7 +1,7 @@
 /**
  * 商店类任务
- * 包含: legion_storebuygoods, legionStoreBuySkinCoins, store_purchase,
- * store_syncpurchaseconfig, collection_claimfreereward
+ * 包含: legion_storebuygoods, legionStoreBuyWhiteJade,
+ * store_purchase, store_syncpurchaseconfig, collection_claimfreereward
  */
 
 import {
@@ -9,6 +9,17 @@ import {
   normalizeBlackMarketPurchaseList,
   toStorePurchaseItemList,
 } from "./blackMarketConfig";
+
+/**
+ * 俱乐部商店购买目标（一键购买按钮实际买什么，改这里即可）
+ * legion_storebuygoods 的 id 是军团商店商品配置 id（LegionStoreConf.id），不是物品 itemId。
+ * 已确认: 1 = 5皮肤币, 5 = 白玉, 6 = 四圣碎片。
+ */
+export const LEGION_STORE_PURCHASE_TARGET = {
+  id: 5,
+  name: "白玉",
+  times: 1,
+};
 
 /**
  * 创建商店类任务执行器
@@ -227,16 +238,37 @@ export function createTasksStore(deps) {
   };
 
   /**
-   * 一键购买俱乐部5皮肤币
+   * 军团商店通用购买
+   * legion_storebuygoods 的 id 是「军团商店商品配置 id」(LegionStoreConf.id)，
+   * 已知: 1 = 5皮肤币, 6 = 四圣碎片；其余商品 id 需按配置确认。
    */
-  const legionStoreBuySkinCoins = async () => {
+  const purchaseLegionStoreGoods = async ({
+    goodsId,
+    goodsName,
+    times = 1,
+    emptyHint = "盐锭不足或未加入军团",
+    logRaw = false,
+  }) => {
+    const id = Number(goodsId);
+
+    if (!Number.isInteger(id) || id <= 0) {
+      addLog({
+        time: new Date().toLocaleTimeString(),
+        message: `未配置「${goodsName}」的军团商店商品ID，请先填写商品ID（已知: 1=5皮肤币, 6=四圣碎片）`,
+        type: "error",
+      });
+      return;
+    }
+
     if (selectedTokens.value.length === 0) return;
+
+    const buyTimes = Math.max(1, Number(times) || 1);
 
     isRunning.value = true;
     shouldStop.value = false;
 
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
+    selectedTokens.value.forEach((tokenId) => {
+      tokenStatus.value[tokenId] = "waiting";
     });
 
     const taskPromises = selectedTokens.value.map(async (tokenId) => {
@@ -248,60 +280,81 @@ export function createTasksStore(deps) {
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== 开始购买俱乐部5皮肤币: ${token.name} ===`,
+          message: `=== 开始购买${goodsName}(商品ID=${id}): ${token.name} ===`,
           type: "info",
         });
 
         await ensureConnection(tokenId);
 
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 发送购买请求...`,
-          type: "info",
-        });
+        let boughtCount = 0;
+        let failed = false;
+        let skipped = false;
 
-        let result = null;
-        for (let i = 0; i < 5; i++) {
+        for (let i = 0; i < buyTimes; i++) {
           if (shouldStop.value) break;
 
-          result = await tokenStore.sendMessageWithPromise(
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${token.name} 发送购买请求 (${i + 1}/${buyTimes})...`,
+            type: "info",
+          });
+
+          const result = await tokenStore.sendMessageWithPromise(
             tokenId,
             "legion_storebuygoods",
-            { id: 1 },
+            { id },
             5000,
           );
 
           await sleep(delayConfig.action);
-        }
 
-        if (result && result.error) {
-          if (result.error.includes("俱乐部商品购买数量超出上限")) {
+          if (logRaw && result) {
             addLog({
               time: new Date().toLocaleTimeString(),
-              message: `${token.name} 本周已购买过皮肤币，跳过`,
+              message: `${token.name} 服务端返回: ${JSON.stringify(result).slice(0, 300)}`,
               type: "info",
             });
-          } else if (result.error.includes("物品不存在")) {
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 盐锭不足或未加入军团，购买失败`,
-              type: "error",
-            });
-            tokenStatus.value[tokenId] = "failed";
-          } else {
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 购买失败: ${result.error}`,
-              type: "error",
-            });
-            tokenStatus.value[tokenId] = "failed";
           }
-        } else {
+
+          if (result && result.error) {
+            if (result.error.includes("俱乐部商品购买数量超出上限")) {
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 本周已购买过${goodsName}，跳过`,
+                type: "info",
+              });
+              skipped = true;
+            } else if (result.error.includes("物品不存在")) {
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} ${emptyHint}，或商品ID(${id})不存在，购买失败`,
+                type: "error",
+              });
+              failed = true;
+            } else {
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 购买失败: ${result.error}`,
+                type: "error",
+              });
+              failed = true;
+            }
+            break;
+          }
+
+          boughtCount += 1;
+        }
+
+        if (failed) {
+          tokenStatus.value[tokenId] = "failed";
+        } else if (boughtCount > 0) {
           addLog({
             time: new Date().toLocaleTimeString(),
-            message: `${token.name} 购买成功，获得皮肤币`,
+            message: `${token.name} 购买成功${boughtCount > 1 ? ` ${boughtCount} 次` : ""}，获得${goodsName}`,
             type: "success",
           });
+          tokenStatus.value[tokenId] = "completed";
+        } else if (skipped) {
           tokenStatus.value[tokenId] = "completed";
         }
       } catch (error) {
@@ -328,6 +381,18 @@ export function createTasksStore(deps) {
     isRunning.value = false;
     shouldStop.value = false;
   };
+
+  /**
+   * 一键购买俱乐部白玉（购买对象见 LEGION_STORE_PURCHASE_TARGET）
+   */
+  const legionStoreBuyWhiteJade = async () =>
+    purchaseLegionStoreGoods({
+      goodsId: LEGION_STORE_PURCHASE_TARGET.id,
+      goodsName: LEGION_STORE_PURCHASE_TARGET.name,
+      times: LEGION_STORE_PURCHASE_TARGET.times,
+      emptyHint: "盐锭不足或未加入军团",
+      logRaw: true,
+    });
 
   /**
    * 免费领取珍宝阁每日奖励
@@ -551,7 +616,7 @@ export function createTasksStore(deps) {
 
   return {
     legion_storebuygoods,
-    legionStoreBuySkinCoins,
+    legionStoreBuyWhiteJade,
     store_purchase,
     store_syncpurchaseconfig,
     collection_claimfreereward,
