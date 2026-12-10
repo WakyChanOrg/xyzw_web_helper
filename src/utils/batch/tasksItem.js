@@ -291,6 +291,286 @@ export function createTasksItem(deps) {
   };
 
   /**
+   * 批量鱼灵升星
+   *
+   * 协议：artifact_upgradestar，body 为 { heroId, itemId }
+   *   - itemId 必须等于该武将当前的 heroes[heroId].artifactId
+   *   - 只传 itemId 或参数名不符，服务端一律返回 400080
+   *
+   * 星级来源：artifactBooks[图鉴ID].claimedStar（1~5，5 为满星）
+   * 升星后 artifactId 会变化，因此每次成功后重新拉取角色数据再继续。
+   *
+   * 服务端错误码（均视为“跳过”，不中断任务）：
+   *   400000 材料不足 / 400150 该武将未装备鱼灵 / 400160 已满星
+   */
+  const ARTIFACT_MAX_STAR = 5;
+
+  const batchArtifactUpgrade = async () => {
+    if (selectedTokens.value.length === 0) return;
+
+    isRunning.value = true;
+    shouldStop.value = false;
+
+    selectedTokens.value.forEach((id) => {
+      tokenStatus.value[id] = "waiting";
+    });
+
+    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+      if (shouldStop.value) return;
+
+      tokenStatus.value[tokenId] = "running";
+      const token = tokens.value.find((t) => t.id === tokenId);
+
+      try {
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `=== 开始鱼灵升星: ${token.name} ===`,
+          type: "info",
+        });
+
+        await ensureConnection(tokenId);
+
+        const fetchRole = async () => {
+          const res = await tokenStore.sendMessageWithPromise(
+            tokenId,
+            "role_getroleinfo",
+            {},
+            8000,
+          );
+          return getResponseRole(res);
+        };
+
+        /** artifactId -> 当前星级（claimedStar） */
+        const buildStarMap = (role) => {
+          const map = {};
+          for (const value of Object.values(role?.artifactBooks || {})) {
+            if (value?.artifactId !== undefined) {
+              map[String(value.artifactId)] = value?.claimedStar ?? 0;
+            }
+          }
+          return map;
+        };
+
+        /** 收集全部「已装备鱼灵」的武将
+         *  不按 claimedStar 预筛：实测 claimedStar 与实际星级可能不一致
+         *  （例：claimedStar=4 实际已是满星），是否可升一律交给服务端判定。 */
+        const collectTargets = (role) => {
+          const starMap = buildStarMap(role);
+          const list = [];
+          for (const [heroId, hero] of Object.entries(role?.heroes || {})) {
+            const itemId = hero?.artifactId;
+            if (!itemId || itemId <= 0) continue;
+            list.push({
+              heroId: Number(heroId),
+              itemId,
+              star: starMap[String(itemId)] ?? 0,
+            });
+          }
+          return list;
+        };
+
+        let role = await fetchRole();
+        if (!role?.heroes) {
+          throw new Error("未能获取角色数据");
+        }
+
+        const targets = collectTargets(role);
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${token.name} 可升星鱼灵: ${targets.length} 个`,
+          type: "info",
+        });
+
+        let upgradedCount = 0;
+        let skippedCount = 0;
+
+        for (const target of targets) {
+          if (shouldStop.value) break;
+
+          let itemId = target.itemId;
+
+          // 单个鱼灵连续升星，直到失败或满星（最高 5 星，最多 4 次）
+          for (let step = 0; step < ARTIFACT_MAX_STAR - 1; step++) {
+            if (shouldStop.value) break;
+
+            try {
+              // 约定：该 Promise 只有业务失败时才 reject，
+              // 因此「没有抛错」即代表本次升星成功，不能用 res.code 判断
+              // （成功响应的 rawData 里并不带 code 字段）。
+              await tokenStore.sendMessageWithPromise(
+                tokenId,
+                "artifact_upgradestar",
+                { heroId: target.heroId, itemId },
+                8000,
+              );
+
+              upgradedCount++;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 武将${target.heroId} 鱼灵${itemId} 升星成功`,
+                type: "success",
+              });
+
+              // 升星后 artifactId 变化，重新取最新数据
+              await new Promise((r) => setTimeout(r, delayConfig.action));
+              role = await fetchRole();
+              const hero = role?.heroes?.[target.heroId];
+              const nextItemId = hero?.artifactId;
+              if (!nextItemId || nextItemId <= 0) break;
+
+              itemId = nextItemId;
+            } catch (err) {
+              // 400000/400150/400160 等业务拒绝，跳过该鱼灵
+              skippedCount++;
+              break;
+            }
+          }
+
+          await new Promise((r) => setTimeout(r, delayConfig.action));
+        }
+
+        // ===== 阶段 B：仓库（未装备）鱼灵 =====
+        // 协议只认 heroId，库存鱼灵必须先临时装备到空槽武将才能升星，
+        // 升完立即 artifact_unload 卸下还原，不影响武将原有装备。
+        role = await fetchRole();
+
+        /** 判定某个 itemId 是否为鱼灵：其前 4 位能在 artifactBooks 中找到 */
+        const bookKeys = new Set(Object.keys(role?.artifactBooks || {}));
+        const isArtifactItem = (id) => {
+          const s = String(id);
+          return s.length === 5 && bookKeys.has(s.slice(0, 4));
+        };
+
+        // 已被武将装备的鱼灵（阶段 A 已经处理过）
+        const equippedIds = new Set(
+          Object.values(role?.heroes || {})
+            .map((h) => h?.artifactId)
+            .filter((id) => id > 0)
+            .map((id) => String(id)),
+        );
+
+        // 可升星的库存鱼灵：itemId 末位是星级，1~4 才可升
+        const stockCandidates = [];
+        for (const [idStr, item] of Object.entries(role?.items || {})) {
+          if ((item?.quantity ?? 0) <= 0) continue;
+          if (equippedIds.has(idStr)) continue;
+          if (!isArtifactItem(idStr)) continue;
+          const star = Number(idStr.slice(-1));
+          if (star < 1 || star >= ARTIFACT_MAX_STAR) continue;
+          stockCandidates.push({ itemId: Number(idStr), star });
+        }
+
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${token.name} 仓库可升星鱼灵: ${stockCandidates.length} 个`,
+          type: "info",
+        });
+
+        for (const candidate of stockCandidates) {
+          if (shouldStop.value) break;
+
+          // 每次重新找空槽武将（上一个鱼灵已卸下释放槽位）
+          role = await fetchRole();
+          const emptyEntry = Object.entries(role?.heroes || {}).find(
+            ([, h]) => !h?.artifactId || h.artifactId <= 0,
+          );
+          if (!emptyEntry) {
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 没有空闲武将可临时装备，跳过剩余仓库鱼灵`,
+              type: "warning",
+            });
+            break;
+          }
+          const holderHeroId = Number(emptyEntry[0]);
+
+          let equipped = false;
+          try {
+            await tokenStore.sendMessageWithPromise(
+              tokenId,
+              "artifact_load",
+              { heroId: holderHeroId, itemId: candidate.itemId, pearlId: 0 },
+              8000,
+            );
+            equipped = true;
+
+            for (let step = 0; step < ARTIFACT_MAX_STAR - 1; step++) {
+              if (shouldStop.value) break;
+
+              await tokenStore.sendMessageWithPromise(
+                tokenId,
+                "artifact_upgradestar",
+                { heroId: holderHeroId },
+                8000,
+              );
+
+              upgradedCount++;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 仓库鱼灵${candidate.itemId} 升星成功（临时装备于武将${holderHeroId}）`,
+                type: "success",
+              });
+
+              await new Promise((r) => setTimeout(r, delayConfig.action));
+              role = await fetchRole();
+              const currentItemId = role?.heroes?.[holderHeroId]?.artifactId;
+              if (!currentItemId || currentItemId <= 0) break;
+              if (Number(String(currentItemId).slice(-1)) >= ARTIFACT_MAX_STAR) {
+                break;
+              }
+            }
+          } catch (err) {
+            // 材料不足等业务拒绝，跳过该鱼灵
+            skippedCount++;
+          } finally {
+            // 无论成功失败都必须卸下，避免鱼灵遗留在武将身上
+            if (equipped) {
+              try {
+                await tokenStore.sendMessageWithPromise(
+                  tokenId,
+                  "artifact_unload",
+                  { heroId: holderHeroId },
+                  8000,
+                );
+              } catch (err) {
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 武将${holderHeroId} 鱼灵卸下失败，请手动检查`,
+                  type: "error",
+                });
+              }
+              await new Promise((r) => setTimeout(r, delayConfig.action));
+            }
+          }
+        }
+
+        tokenStatus.value[tokenId] = "completed";
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${token.name} === 鱼灵升星完成：成功 ${upgradedCount} 次，跳过 ${skippedCount} 个 ===`,
+          type: upgradedCount > 0 ? "success" : "warning",
+        });
+      } catch (error) {
+        console.error(error);
+        tokenStatus.value[tokenId] = "failed";
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${token.name} 鱼灵升星失败: ${error.message}`,
+          type: "error",
+        });
+      } finally {
+        tokenStore.closeWebSocketConnection(tokenId);
+        releaseConnectionSlot();
+      }
+    });
+
+    await Promise.all(taskPromises);
+    isRunning.value = false;
+    currentRunningTokenId.value = null;
+    message.success("批量鱼灵升星结束");
+  };
+
+  /**
    * 批量图鉴升星
    */
   const batchBookUpgrade = async () => {
@@ -1640,6 +1920,7 @@ export function createTasksItem(deps) {
     batchFish,
     batchRecruit,
     batchHeroUpgrade,
+    batchArtifactUpgrade,
     batchBookUpgrade,
     batchClaimStarRewards,
     batchClaimPeachTasks,

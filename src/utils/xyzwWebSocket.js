@@ -293,6 +293,10 @@ export function registerDefaultCommands(reg) {
     .register("artifact_lottery", { lotteryNumber: 1, newFree: true, type: 1 })
     .register("artifact_exchange")
 
+    // 鱼灵升星：body 必须是 { heroId, itemId }，
+    // itemId 取该武将 heroes[heroId].artifactId，缺任一字段服务端均返回 400080
+    .register("artifact_upgradestar")
+
     // 灯神相关
     .register("genie_sweep", { genieId: 1 })
     .register("genie_buysweep")
@@ -1266,6 +1270,7 @@ export class XyzwWebSocketClient {
       hero_heroupgradestarresp: "hero_heroupgradestar",
       hero_heroupgradelevelresp: "hero_heroupgradelevel",
       hero_heroupgradeorderresp: "hero_heroupgradeorder",
+      artifact_upgradestarresp: "artifact_upgradestar",
       book_upgraderesp: "book_upgrade",
       book_claimpointrewardresp: "book_claimpointreward",
       // 军团信息

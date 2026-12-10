@@ -632,6 +632,13 @@
                 </n-button>
                 <n-button
                   size="small"
+                  @click="batchArtifactUpgrade"
+                  :disabled="isRunning || selectedTokens.length === 0"
+                >
+                  鱼灵一键升星
+                </n-button>
+                <n-button
+                  size="small"
                   @click="batchBookUpgrade"
                   :disabled="isRunning || selectedTokens.length === 0"
                 >
@@ -6167,6 +6174,7 @@ const {
   batchRecruit,
   batchRedeemCodes,
   batchHeroUpgrade,
+  batchArtifactUpgrade,
   batchBookUpgrade,
   batchClaimStarRewards,
   batchClaimPeachTasks,
