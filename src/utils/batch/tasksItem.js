@@ -449,12 +449,8 @@ export function createTasksItem(deps) {
                 `${tokenName} 英雄ID:${heroId}`,
               );
 
+              // 成功不逐条提示：结束时由完成行统一报「成功 N 次」
               upgraded++;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${tokenName} 英雄ID:${heroId} 升星成功 (第${i}次)`,
-                type: "success",
-              });
             } catch (err) {
               // 碎片不足 / 已满星 / 该武将状态不支持升星：都属正常终止，静默跳过该武将
               const stop = describeStarStop(err);
@@ -955,7 +951,7 @@ export function createTasksItem(deps) {
       const tokenName = token?.name || tokenId;
       let upgraded = 0;
       let blocked = 0;
-      // 因「武将状态不支持升星」(20002) 被服务端挡下的个数，用于全部被拒时的诊断
+      // 因「状态不支持升星」(20002) 被服务端挡下的条目数，用于全部被拒时的诊断
       let stateSkips = 0;
       // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
       let ownsSlot = false;
@@ -972,10 +968,17 @@ export function createTasksItem(deps) {
         });
 
         /**
-         * 只遍历账号已拥有的武将：未拥有武将的图鉴请求必然被拒，白白消耗限频配额。
-         * 拉取失败时退回完整字典，保证功能仍可执行。
+         * 图鉴升星有**两套条目**，ID 空间不同、但都走 `book_upgrade`：
+         *   1) 武将图鉴 —— 键是武将ID（`role.heroes`，3 位，如 107）
+         *   2) 鱼灵图鉴 —— 键是鱼灵ID（`role.artifactBooks`，4 位，如 1604），
+         *      值为 `{ artifactId, claimedStar }`
+         * 3 位 / 4 位不会撞号，服务端按 ID 自己落到对应的图鉴条目上。
+         *
+         * 历史坑：原始代码与 `StarUpgradeCard.vue` 只遍历武将ID，鱼灵图鉴整段漏掉；
+         * 中间版本又只跑鱼灵、把武将图鉴漏掉。两段必须都跑。
          */
-        let targets = heroIds;
+        const segments = [];
+        let bookStates = {};
         try {
           const roleRes = await tokenStore.sendMessageWithPromise(
             tokenId,
@@ -984,58 +987,116 @@ export function createTasksItem(deps) {
             15000,
           );
           const role = getResponseRole(roleRes);
-          const owned = Object.keys(role?.heroes || {})
+          bookStates = role?.artifactBooks || {};
+          const heroBookIds = Object.keys(role?.heroes || {})
             .map(Number)
-            .filter((id) => Number.isFinite(id) && id > 0);
-          if (owned.length > 0) targets = owned;
+            .filter((id) => Number.isFinite(id) && id > 0)
+            .sort((a, b) => a - b);
+          const fishBookIds = Object.keys(bookStates)
+            .map(Number)
+            .filter((id) => Number.isFinite(id) && id > 0)
+            .sort((a, b) => a - b);
+          if (heroBookIds.length > 0) {
+            segments.push({ name: "武将图鉴", ids: heroBookIds });
+          }
+          if (fishBookIds.length > 0) {
+            segments.push({ name: "鱼灵图鉴", ids: fishBookIds });
+          }
         } catch (error) {
           addLog({
             time: new Date().toLocaleTimeString(),
-            message: `${tokenName} 获取角色武将失败，改为遍历全部武将: ${error.message}`,
+            message: `${tokenName} 获取角色图鉴失败: ${error.message}`,
             type: "warning",
           });
         }
 
+        // 兜底：图鉴列表拿不到时按英雄字典试一遍，至少不会整轮空跑（正常情况下不会走到）
+        if (segments.length === 0) {
+          segments.push({ name: "武将图鉴", ids: heroIds });
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokenName} 未取到图鉴列表，暂按英雄字典兜底（结果可能无效）`,
+            type: "warning",
+          });
+        }
+
+        const totalTargets = segments.reduce((n, s) => n + s.ids.length, 0);
+
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} 待升星图鉴 ${targets.length} 个`,
+          message: `${tokenName} 待升星图鉴 ${totalTargets} 条（${segments
+            .map((s) => `${s.name} ${s.ids.length}`)
+            .join(" + ")}）`,
           type: "info",
         });
 
-        for (const heroId of targets) {
-          if (shouldStop.value) break;
+        for (const segment of segments) {
+          /**
+           * 连续多少条「材料/点数不足」就判定该段点数已用尽。
+           * 图鉴升星消耗的是账号级的图鉴点数（点数由 `book_claimpointreward` 领），
+           * 一旦见底，后面的每一条都会回 600010。挨个白跑 60 多条既慢又毫无意义。
+           * 只在本段内提前结束，不影响下一段——两套图鉴可能各用各的点数。
+           */
+          const MATERIAL_STREAK_LIMIT = 8;
+          let materialStreak = 0;
 
-          // 每个武将尝试最多10次图鉴升星（成功就继续，服务器拒绝就换下一个）
-          for (let i = 1; i <= 10; i++) {
+          for (const bookId of segment.ids) {
             if (shouldStop.value) break;
 
-            try {
-              await sendStarCmdWithRetry(
-                tokenId,
-                "book_upgrade",
-                { heroId },
-                `${tokenName} 武将ID:${heroId}`,
-              );
+            let upgradedThisBook = 0;
+            let stopKind = null;
 
-              upgraded++;
+            // 每条图鉴最多连升 10 级（成功就继续，服务端拒绝就换下一条）
+            for (let i = 1; i <= 10; i++) {
+              if (shouldStop.value) break;
+
+              try {
+                await sendStarCmdWithRetry(
+                  tokenId,
+                  "book_upgrade",
+                  { heroId: bookId },
+                  `${tokenName} ${segment.name}${bookId}`,
+                );
+
+                // 成功不逐条提示：结束时由完成行统一报「成功 N 次」
+                upgraded++;
+                upgradedThisBook++;
+              } catch (err) {
+                // 点数/材料不足、已满星、状态不支持：都属正常终止，静默跳过该条图鉴
+                const stop = describeStarStop(err);
+                stopKind = stop.kind;
+                if (!stop.expected) {
+                  blocked++;
+                  const b =
+                    bookStates[bookId] || bookStates[String(bookId)] || null;
+                  addLog({
+                    time: new Date().toLocaleTimeString(),
+                    message: `${tokenName} ${segment.name}${bookId} 升星异常（${stop.reason}）${
+                      b ? `｜claimedStar=${b.claimedStar ?? "?"}` : ""
+                    }`,
+                    type: "warning",
+                  });
+                } else if (stop.kind === "state") {
+                  stateSkips++;
+                }
+                break;
+              }
+            }
+
+            if (upgradedThisBook > 0) {
+              materialStreak = 0;
+            } else if (stopKind === "material" || stopKind === "empty") {
+              materialStreak += 1;
+            } else {
+              materialStreak = 0;
+            }
+
+            if (materialStreak >= MATERIAL_STREAK_LIMIT) {
               addLog({
                 time: new Date().toLocaleTimeString(),
-                message: `${tokenName} 武将ID:${heroId} 图鉴升星成功 (第${i}次)`,
-                type: "success",
+                message: `${tokenName} ${segment.name} 连续 ${materialStreak} 条均提示材料/点数不足，判定点数已用尽，本段提前结束`,
+                type: "info",
               });
-            } catch (err) {
-              // 碎片不足 / 已满星 / 该武将状态不支持：都属正常终止，静默跳过该武将
-              const stop = describeStarStop(err);
-              if (!stop.expected) {
-                blocked++;
-                addLog({
-                  time: new Date().toLocaleTimeString(),
-                  message: `${tokenName} 武将ID:${heroId} 图鉴升星异常（${stop.reason}）`,
-                  type: "warning",
-                });
-              } else if (stop.kind === "state") {
-                stateSkips++;
-              }
               break;
             }
           }
@@ -1049,10 +1110,10 @@ export function createTasksItem(deps) {
         if (upgraded === 0) summary.idleAccounts += 1;
 
         // 全部候选都被 20002 挡住，多半是协议/参数问题，必须显式告警，不能被「静默跳过」吞掉
-        if (upgraded === 0 && stateSkips > 0 && stateSkips >= targets.length) {
+        if (upgraded === 0 && stateSkips > 0 && stateSkips >= totalTargets) {
           addLog({
             time: new Date().toLocaleTimeString(),
-            message: `${tokenName} 全部 ${targets.length} 个武将都被服务端拒绝（20002 状态不符），疑似图鉴升星协议/参数变化，请反馈`,
+            message: `${tokenName} 全部 ${totalTargets} 条图鉴都被服务端拒绝（20002 状态不符），疑似图鉴升星协议/参数变化，请反馈`,
             type: "error",
           });
         }
@@ -1061,7 +1122,7 @@ export function createTasksItem(deps) {
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} === 图鉴升星完成：成功 ${upgraded} 次${
             blocked > 0 ? `，${blocked} 个异常` : ""
-          }${stateSkips > 0 ? `，${stateSkips} 个武将状态不支持升星已跳过` : ""} ===`,
+          } ===`,
           type: upgraded > 0 ? "success" : "warning",
         });
       } catch (error) {
@@ -1155,12 +1216,8 @@ export function createTasksItem(deps) {
               `${tokenName} 领取图鉴奖励`,
             );
 
+            // 成功不逐条提示：结束时由完成行统一报「成功 N 次」
             claimed++;
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${tokenName} 领取图鉴奖励成功 (第${i}次)`,
-              type: "success",
-            });
           } catch (err) {
             // 没有可领奖励（600020 / 3500020 等）属正常终止：静默结束，只在真异常时提示
             const stop = describeStarStop(err);
