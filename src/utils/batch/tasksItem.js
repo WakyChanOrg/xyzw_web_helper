@@ -41,6 +41,20 @@ export function createTasksItem(deps) {
 
   const heroIds = Object.keys(HERO_DICT).map(Number);
 
+  /**
+   * 判断一条已 resolve 的协议响应是否成功。
+   *
+   * `sendMessageWithPromise` 的实现是：业务失败（信封 code !== 0）直接 reject，
+   * 成功时 resolve 出来的是**响应体**（如 `{ role: {...} }`），信封里的 code 根本
+   * 不在这个对象上。所以「resolve 即成功」，绝不能再用 `res.code === 0` 判定，
+   * 否则每次成功的升星都会被当成失败。
+   */
+  const isCmdSuccess = (res) =>
+    !(res && typeof res.code === "number" && res.code !== 0);
+
+  /** 升星类请求的最小间隔：过快会被服务端以 200400「操作太快」拒绝 */
+  const STAR_MIN_DELAY = 300;
+
   const normalizeRedeemCodes = (codes) => {
     const rawCodes = Array.isArray(codes)
       ? codes
@@ -217,20 +231,57 @@ export function createTasksItem(deps) {
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      const tokenName = token?.name || tokenId;
+      let upgraded = 0;
+      let blocked = 0;
 
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== 开始英雄升星: ${token.name} ===`,
+          message: `=== 开始英雄升星: ${tokenName} ===`,
           type: "info",
         });
 
         await ensureConnection(tokenId);
 
-        for (const heroId of heroIds) {
+        /**
+         * 只用「账号已拥有」的英雄做目标：
+         * 未拥有的英雄发升星必定被服务端拒绝，白跑请求还会触发「操作太快」限流。
+         * 拉取失败时退回完整字典，保证功能仍可执行。
+         */
+        let targets = heroIds;
+        try {
+          const roleRes = await tokenStore.sendMessageWithPromise(
+            tokenId,
+            "role_getroleinfo",
+            {},
+            15000,
+          );
+          const role = getResponseRole(roleRes);
+          const owned = Object.keys(role?.heroes || {})
+            .map(Number)
+            .filter((id) => Number.isFinite(id) && id > 0);
+          if (owned.length > 0) targets = owned;
+        } catch (error) {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokenName} 获取角色英雄失败，改为遍历全部英雄: ${error.message}`,
+            type: "warning",
+          });
+        }
+
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${tokenName} 待升星英雄 ${targets.length} 个`,
+          type: "info",
+        });
+
+        const actionDelay = Math.max(delayConfig.action || 0, STAR_MIN_DELAY);
+
+        for (const heroId of targets) {
           if (shouldStop.value) break;
 
-          // 每个英雄尝试最多10次升星（只要成功就继续，失败则跳过该英雄）
+          // 每个英雄最多尝试 10 次升星：成功就继续，服务器拒绝（碎片不足/满星）就换下一个
           for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
@@ -239,43 +290,45 @@ export function createTasksItem(deps) {
                 tokenId,
                 "hero_heroupgradestar",
                 { heroId },
-                5000,
+                8000,
               );
-              const ok =
-                res &&
-                (res.code === 0 || res.success === true || res.result === 0);
+              if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
 
-              if (ok) {
-                addLog({
-                  time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
-                  type: "success",
-                });
-                // 成功了继续尝试下一级，直到失败或达到10次
-              } else {
-                // 失败说明无法继续升星（碎片不足或满星），跳出循环处理下一个英雄
-                throw new Error("升星失败");
-              }
+              upgraded++;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${tokenName} 英雄ID:${heroId} 升星成功 (第${i}次)`,
+                type: "success",
+              });
             } catch (err) {
-              // 失败则停止当前英雄的升星尝试
+              // 服务器拒绝说明该英雄已无法继续升星，换下一个英雄
+              blocked++;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${tokenName} 英雄ID:${heroId} 停止升星（${err.message}）`,
+                type: "info",
+              });
               break;
             }
-            await new Promise((r) => setTimeout(r, delayConfig.action));
+            await new Promise((r) => setTimeout(r, actionDelay));
           }
         }
+
+        // 刷新角色数据，让界面上的星级同步
+        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
 
         tokenStatus.value[tokenId] = "completed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 英雄升星完成 ===`,
-          type: "success",
+          message: `${tokenName} === 英雄升星完成：成功 ${upgraded} 次，${blocked} 个英雄无法继续 ===`,
+          type: upgraded > 0 ? "success" : "warning",
         });
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `英雄升星失败: ${error.message}`,
+          message: `${tokenName} 英雄升星失败: ${error.message}`,
           type: "error",
         });
       } finally {
@@ -738,28 +791,23 @@ export function createTasksItem(deps) {
                 tokenId,
                 "book_upgrade",
                 { heroId },
-                5000,
+                8000,
               );
-              const ok =
-                res &&
-                (res.code === 0 || res.success === true || res.result === 0);
+              if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
 
-              if (ok) {
-                addLog({
-                  time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 英雄ID:${heroId} 图鉴升星成功 (第${i}次)`,
-                  type: "success",
-                });
-                // 成功了继续尝试下一级，直到失败或达到10次
-              } else {
-                // 失败说明无法继续图鉴升星（碎片不足或满星），跳出循环处理下一个英雄
-                throw new Error("图鉴升星失败");
-              }
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 英雄ID:${heroId} 图鉴升星成功 (第${i}次)`,
+                type: "success",
+              });
+              // 成功了继续尝试下一级，直到失败或达到10次
             } catch (err) {
-              // 失败则停止当前英雄的图鉴升星尝试
+              // 失败说明无法继续图鉴升星（碎片不足或满星），跳出循环处理下一个英雄
               break;
             }
-            await new Promise((r) => setTimeout(r, delayConfig.action));
+            await new Promise((r) =>
+              setTimeout(r, Math.max(delayConfig.action || 0, STAR_MIN_DELAY)),
+            );
           }
         }
 
@@ -824,27 +872,22 @@ export function createTasksItem(deps) {
               tokenId,
               "book_claimpointreward",
               {},
-              5000,
+              8000,
             );
-            const ok =
-              res &&
-              (res.code === 0 || res.success === true || res.result === 0);
+            if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
 
-            if (ok) {
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 领取图鉴奖励成功`,
-                type: "success",
-              });
-            } else {
-              // 如果领取失败（比如没有奖励可领了），停止尝试
-              throw new Error("领取奖励失败");
-            }
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 领取图鉴奖励成功`,
+              type: "success",
+            });
           } catch (err) {
-            // 失败则停止尝试
+            // 领取失败（没有可领奖励）则停止尝试
             break;
           }
-          await new Promise((r) => setTimeout(r, delayConfig.action));
+          await new Promise((r) =>
+            setTimeout(r, Math.max(delayConfig.action || 0, STAR_MIN_DELAY)),
+          );
         }
 
         tokenStatus.value[tokenId] = "completed";
