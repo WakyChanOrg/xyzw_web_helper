@@ -54,14 +54,18 @@ export function createTasksItem(deps) {
     !(res && typeof res.code === "number" && res.code !== 0);
 
   /**
-   * 本账号两条升星请求之间的最小间隔。
-   *
-   * 真正的全局节奏由 `utils/starRateLimit.js` 的跨账号闸门负责（默认 800ms，会按服务端
-   * 反馈自适应）。这里只保留一个很小的让出间隔：请求是在串行链外 sleep 的，不会占住
-   * 全局槽位，故不会拖慢其它账号；把它压在 800ms 只会让「全局 800ms + 本账号 800ms」
-   * 叠加，多账号时白白多花一倍时间。
+   * 武将满星星级。实测（8181 号 107 吕布）star=30 即满星，服务端对满星武将的升星请求
+   * 一律回 20002「参数缺失或武将状态不符合条件」，所以拉 role 时直接按这个阈值滤掉，
+   * 连请求都不发——既省一次必然失败的请求，也不再刷「升星异常」的红字。
    */
-  const STAR_MIN_DELAY = 150;
+  const HERO_MAX_STAR = 30;
+
+  /**
+   * 升星类请求的节奏**全部**由 `utils/starRateLimit.js` 的跨账号闸门负责，循环里不再
+   * 额外 sleep。历史坑：闸门 800ms + 本账号 300ms 两次等待是叠加的，单账号一轮 60 多个
+   * 武将白白多花约 20 秒，且业务性失败还会把自适应间隔锁死在 800ms。
+   * UI 里的「操作延迟」没有丢，它作为 `minGap` 传给闸门，成为全局间隔的下限。
+   */
 
   /**
    * 限频类错误码：400340 实测为限频（参考 PeachInfoV2 的 RATE_LIMIT_CODE），
@@ -85,29 +89,52 @@ export function createTasksItem(deps) {
    *
    * 400010 / 400000 / 400160 属于**正常终止**：碎片或本体不够、已满星，
    * 升星到这一步本来就该停，不是代码故障；只有剩下的未知码才算真异常。
+   *
+   * `kind` 用来区分「为什么停」，供调用方决定要不要提示：
+   *   material=材料不足 / full=已满星 / state=该武将状态不接受升星 / rate=限频 / unknown=其它
+   *
    * @param {Error} error 捕获到的错误
-   * @returns {{ reason: string, expected: boolean }}
+   * @returns {{ reason: string, expected: boolean, kind: string }}
    */
   const describeStarStop = (error) => {
     const msg = error?.message || String(error || "");
     if (msg.includes("400010"))
-      return { reason: "碎片/本体不足", expected: true };
+      return { reason: "碎片/本体不足", expected: true, kind: "material" };
     if (msg.includes("400000"))
-      return { reason: "没有可消耗的本体", expected: true };
-    if (msg.includes("400160")) return { reason: "已满星", expected: true };
+      return { reason: "没有可消耗的本体", expected: true, kind: "material" };
+    if (msg.includes("400160"))
+      return { reason: "已满星", expected: true, kind: "full" };
     if (msg.includes("400150"))
-      return { reason: "该武将未装备鱼灵", expected: true };
+      return { reason: "该武将未装备鱼灵", expected: true, kind: "state" };
     // 600010 出现在图鉴模块：空参数报 20002（缺字段），带 heroId 后报 600010，
     // 说明字段被接受、是「图鉴条件不满足」，按正常跳过处理
     if (msg.includes("600010"))
-      return { reason: "图鉴材料/点数不足", expected: true };
+      return { reason: "图鉴材料/点数不足", expected: true, kind: "material" };
+    /**
+     * 600020 出现在「领取图鉴奖励」：与 600010 同属图鉴模块的业务码，出现在领奖被拒时，
+     * 语义按「这一档没有可领的奖励」处理（客户端已把点数能领的都领完了）。
+     * 归入正常跳过，不再当「未知错误」刷红字；若某账号一次都没领到，完成行会带上这个原因，
+     * 便于区分「真的没奖励」和「接口变了」。
+     */
+    if (msg.includes("600020"))
+      return { reason: "图鉴暂无可领取的奖励", expected: true, kind: "empty" };
     // 注意 200020 是另一个码，必须先排除，否则会被下面的 20002 误吞
-    if (msg.includes("200020")) return { reason: msg, expected: false };
+    if (msg.includes("200020"))
+      return { reason: msg, expected: false, kind: "unknown" };
+    /**
+     * 20002 = 「参数缺失或武将状态不符合条件」。
+     *
+     * 判据：同一批请求里其它武将能正常升星（或报 400010 碎片不足），说明 `{heroId}` 这个
+     * 参数是对的；只有个别武将报 20002，就是**该武将当前状态不接受升星**（典型如星级/进阶
+     * 已顶格、或已进入觉醒分支），不是代码故障。实测例：8181 号 107(吕布) star=30、
+     * level=6000、order=19 全满，报 20002，而其它武将正常。
+     * 因此归入「正常跳过」，不再当异常刷警告——但调用方会统计数量，全部被拒时单独告警。
+     */
     if (msg.includes("20002"))
-      return { reason: "参数或武将状态不符合升星条件", expected: false };
+      return { reason: "该武将状态不支持升星", expected: true, kind: "state" };
     if (isRateLimitError(error))
-      return { reason: "重试后仍被限频", expected: false };
-    return { reason: msg, expected: false };
+      return { reason: "重试后仍被限频", expected: false, kind: "rate" };
+    return { reason: msg, expected: false, kind: "unknown" };
   };
 
   /**
@@ -137,6 +164,9 @@ export function createTasksItem(deps) {
       },
       {
         label,
+        // 把 UI 里的「操作延迟」并进闸门，作为全局间隔的下限：
+        // 保留用户可调的节奏，同时避免「全局 800ms + 本账号 300ms」两次等待叠加。
+        minGap: delayConfig.action || 0,
         // 只在排到较长冷却时才提示，避免每个请求刷一行日志
         onWait: (wait) => {
           if (wait < 1500) return;
@@ -340,6 +370,8 @@ export function createTasksItem(deps) {
       const tokenName = token?.name || tokenId;
       let upgraded = 0;
       let blocked = 0;
+      // 因「武将状态不支持升星」(20002) 被服务端挡下的个数，用于全部被拒时的诊断
+      let stateSkips = 0;
       // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
       let ownsSlot = false;
 
@@ -355,12 +387,15 @@ export function createTasksItem(deps) {
         });
 
         /**
-         * 只用「账号已拥有」的英雄做目标：
-         * 未拥有的英雄发升星必定被服务端拒绝，白跑请求还会触发「操作太快」限流。
-         * 拉取失败时退回完整字典，保证功能仍可执行。
+         * 只用「账号已拥有且未满星」的英雄做目标：
+         * - 未拥有的英雄发升星必定被拒，白跑请求还会触发「操作太快」限流；
+         * - 星级已顶格（star >= HERO_MAX_STAR，实测满星为 30）的武将再发必被 20002 拒绝，
+         *   干脆不发，省掉每个满星武将一次白请求。
+         * 拉取失败时退回完整字典，保证功能仍可执行（此时满星保护失效，靠 20002 静默跳过兜底）。
          */
         let targets = heroIds;
         let heroStates = {};
+        let maxedCount = 0;
         try {
           const roleRes = await tokenStore.sendMessageWithPromise(
             tokenId,
@@ -373,7 +408,15 @@ export function createTasksItem(deps) {
           const owned = Object.keys(heroStates)
             .map(Number)
             .filter((id) => Number.isFinite(id) && id > 0);
-          if (owned.length > 0) targets = owned;
+          if (owned.length > 0) {
+            const upgradable = owned.filter((id) => {
+              const h = heroStates[id] ?? heroStates[String(id)];
+              const star = Number(h?.star);
+              return !(Number.isFinite(star) && star >= HERO_MAX_STAR);
+            });
+            maxedCount = owned.length - upgradable.length;
+            targets = upgradable;
+          }
         } catch (error) {
           addLog({
             time: new Date().toLocaleTimeString(),
@@ -384,12 +427,13 @@ export function createTasksItem(deps) {
 
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} 待升星英雄 ${targets.length} 个`,
+          message: `${tokenName} 待升星英雄 ${targets.length} 个${
+            maxedCount > 0 ? `（${maxedCount} 个已满星，跳过）` : ""
+          }`,
           type: "info",
         });
 
-        const actionDelay = Math.max(delayConfig.action || 0, STAR_MIN_DELAY);
-
+        // 不再需要每请求 sleep：节奏由 starRateLimit 的全局闸门统一控制
         for (const heroId of targets) {
           if (shouldStop.value) break;
 
@@ -412,7 +456,7 @@ export function createTasksItem(deps) {
                 type: "success",
               });
             } catch (err) {
-              // 碎片不足 / 已满星属于正常终止：静默跳过该武将，不打日志
+              // 碎片不足 / 已满星 / 该武将状态不支持升星：都属正常终止，静默跳过该武将
               const stop = describeStarStop(err);
               if (!stop.expected) {
                 blocked++;
@@ -426,10 +470,12 @@ export function createTasksItem(deps) {
                   message: `${tokenName} 英雄ID:${heroId} 升星异常（${stop.reason}）${stateText}`,
                   type: "warning",
                 });
+              } else if (stop.kind === "state") {
+                // 状态不支持升星（例如星级/进阶已顶格的吕布）：按正常跳过处理，只计数不刷日志
+                stateSkips++;
               }
               break;
             }
-            await new Promise((r) => setTimeout(r, actionDelay));
           }
         }
 
@@ -439,12 +485,31 @@ export function createTasksItem(deps) {
         tokenStatus.value[tokenId] = "completed";
         summary.upgraded += upgraded;
         if (upgraded === 0) summary.idleAccounts += 1;
+
+        /**
+         * 全部候选都被 20002 挡住 = 大概率是协议/参数层面的问题（不是个别武将状态），
+         * 必须显式告警，否则会被「正常跳过」静默掉，看起来就像什么都没做。
+         */
+        if (upgraded === 0 && stateSkips > 0 && stateSkips >= targets.length) {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokenName} 全部 ${targets.length} 个武将都被服务端拒绝（20002 状态不符），疑似升星协议/参数变化，请反馈`,
+            type: "error",
+          });
+        }
+
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} === 英雄升星完成：成功 ${upgraded} 次${
             blocked > 0 ? `，${blocked} 个异常` : ""
+          }${stateSkips > 0 ? `，${stateSkips} 个武将状态不支持升星已跳过` : ""}${
+            maxedCount > 0 ? `，${maxedCount} 个已满星未尝试` : ""
           } ===`,
-          type: upgraded > 0 ? "success" : "warning",
+          // 全部武将都已满星时「成功 0 次」是正常结论，不该标黄告警
+          type:
+            upgraded > 0 || (targets.length === 0 && maxedCount > 0)
+              ? "success"
+              : "warning",
         });
       } catch (error) {
         console.error(error);
@@ -890,6 +955,8 @@ export function createTasksItem(deps) {
       const tokenName = token?.name || tokenId;
       let upgraded = 0;
       let blocked = 0;
+      // 因「武将状态不支持升星」(20002) 被服务端挡下的个数，用于全部被拒时的诊断
+      let stateSkips = 0;
       // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
       let ownsSlot = false;
 
@@ -957,7 +1024,7 @@ export function createTasksItem(deps) {
                 type: "success",
               });
             } catch (err) {
-              // 碎片不足 / 已满星属于正常终止：静默跳过该武将，不打日志
+              // 碎片不足 / 已满星 / 该武将状态不支持：都属正常终止，静默跳过该武将
               const stop = describeStarStop(err);
               if (!stop.expected) {
                 blocked++;
@@ -966,12 +1033,11 @@ export function createTasksItem(deps) {
                   message: `${tokenName} 武将ID:${heroId} 图鉴升星异常（${stop.reason}）`,
                   type: "warning",
                 });
+              } else if (stop.kind === "state") {
+                stateSkips++;
               }
               break;
             }
-            await new Promise((r) =>
-              setTimeout(r, Math.max(delayConfig.action || 0, STAR_MIN_DELAY)),
-            );
           }
         }
 
@@ -981,11 +1047,21 @@ export function createTasksItem(deps) {
         tokenStatus.value[tokenId] = "completed";
         summary.upgraded += upgraded;
         if (upgraded === 0) summary.idleAccounts += 1;
+
+        // 全部候选都被 20002 挡住，多半是协议/参数问题，必须显式告警，不能被「静默跳过」吞掉
+        if (upgraded === 0 && stateSkips > 0 && stateSkips >= targets.length) {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokenName} 全部 ${targets.length} 个武将都被服务端拒绝（20002 状态不符），疑似图鉴升星协议/参数变化，请反馈`,
+            type: "error",
+          });
+        }
+
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} === 图鉴升星完成：成功 ${upgraded} 次${
             blocked > 0 ? `，${blocked} 个异常` : ""
-          } ===`,
+          }${stateSkips > 0 ? `，${stateSkips} 个武将状态不支持升星已跳过` : ""} ===`,
           type: upgraded > 0 ? "success" : "warning",
         });
       } catch (error) {
@@ -1053,6 +1129,8 @@ export function createTasksItem(deps) {
       const token = tokens.value.find((t) => t.id === tokenId);
       const tokenName = token?.name || tokenId;
       let claimed = 0;
+      // 停下来的原因（服务端业务码），只在一次都没领到时写进完成行，便于区分「真没奖励」和「接口变了」
+      let stopReason = null;
       // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
       let ownsSlot = false;
 
@@ -1084,8 +1162,9 @@ export function createTasksItem(deps) {
               type: "success",
             });
           } catch (err) {
-            // 没有可领奖励属正常终止：静默结束，只在异常时提示
+            // 没有可领奖励（600020 / 3500020 等）属正常终止：静默结束，只在真异常时提示
             const stop = describeStarStop(err);
+            stopReason = stop.reason;
             if (!stop.expected) {
               addLog({
                 time: new Date().toLocaleTimeString(),
@@ -1095,9 +1174,6 @@ export function createTasksItem(deps) {
             }
             break;
           }
-          await new Promise((r) =>
-            setTimeout(r, Math.max(delayConfig.action || 0, STAR_MIN_DELAY)),
-          );
         }
 
         // 刷新角色数据，让界面上的图鉴奖励状态同步
@@ -1108,7 +1184,9 @@ export function createTasksItem(deps) {
         if (claimed === 0) summary.idleAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} === 领取图鉴奖励完成：成功 ${claimed} 次 ===`,
+          message: `${tokenName} === 领取图鉴奖励完成：成功 ${claimed} 次${
+            claimed === 0 && stopReason ? `（${stopReason}）` : ""
+          } ===`,
           type: claimed > 0 ? "success" : "warning",
         });
       } catch (error) {

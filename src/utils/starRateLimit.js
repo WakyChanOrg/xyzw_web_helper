@@ -118,13 +118,44 @@ export const starEstMs = () => est;
  */
 export const starQueueDepth = () => pending;
 
-/** 按当前估计值排定下一次可发送时刻 */
-const scheduleNext = () => {
-  nextAllowedAt = Date.now() + est + EST_MARGIN;
-};
-
 /** 距离下一次允许发送还要等多久（ms） */
 const cooldownLeft = () => Math.max(0, nextAllowedAt - Date.now());
+
+/**
+ * 有效间隔 = 学习到的间隔 与 调用方要求的下限 中较大者。
+ * @param {number} minGap 调用方下限（例如 UI 里的「操作延迟」），0 表示不额外要求
+ * @returns {number} 毫秒
+ */
+const gapMs = (minGap) => Math.max(est, minGap || 0);
+
+/**
+ * 记一次「健康」响应。
+ *
+ * 不仅是成功，**业务性拒绝（碎片不足 / 已满星 / 状态不符）同样算健康**：服务端明明受理了
+ * 请求并给了明确业务答复，说明这一发没有撞上限频。若把它当失败清零，一次「60 多个武将
+ * 大多没材料」的遍历里连续成功数永远攒不起来，间隔就永远停在初始的 800ms，白白慢一倍。
+ */
+const noteHealthy = () => {
+  okStreak += 1;
+  if (okStreak >= OK_BEFORE_SHRINK) {
+    okStreak = 0;
+    est = clampEst(est - EST_SHRINK);
+    persistEst();
+  }
+  // 发送时已按「发出时刻 + 间隔」占好位，这里不动 nextAllowedAt：
+  // 响应比间隔先回来就继续等那个占位时刻，比间隔晚回来则已经可以立即发下一条。
+};
+
+/**
+ * 记一次「被限流」：乘性放大间隔，并自被打回的时刻重新排期。
+ * @param {number} minGap 调用方下限
+ */
+const noteRateLimited = (minGap) => {
+  okStreak = 0;
+  est = clampEst(est * EST_GROW);
+  persistEst();
+  nextAllowedAt = Date.now() + gapMs(minGap) + EST_MARGIN;
+};
 
 /**
  * 发送一条升星命令。
@@ -133,9 +164,14 @@ const cooldownLeft = () => Math.max(0, nextAllowedAt - Date.now());
  * 被限流（400340/400312/200400）时按学习到的间隔放大并自动重试；其它业务拒绝
  * （碎片不足、已满星……）原样抛出，由调用方决定是否换下一个目标。
  *
+ * 排期基准是**发送时刻**而不是响应时刻：`nextAllowedAt` 在发出去那一刻就按间隔占好位，
+ * 于是 RTT 与间隔是重叠的，不会变成「间隔 + 一个来回」。这是图鉴那类一跑几十上百发
+ * 的任务能快一倍的关键。
+ *
  * @param {Function} task 实际发送函数，返回 Promise
  * @param {object} [opt] 选项
  * @param {string} [opt.label] 日志前缀（如「角色名 英雄ID:314」）
+ * @param {number} [opt.minGap] 间隔下限（ms），用于把 UI 里的「操作延迟」折进来，0 为不设
  * @param {Function} [opt.onWait] 因全局冷却等待时的回调，参数为等待毫秒数
  * @param {Function} [opt.onRetry] 命中限流准备重试时的回调，参数为 { attempt, waitMs }
  * @param {number} [opt.maxRetry] 限流最大重试次数
@@ -144,7 +180,7 @@ const cooldownLeft = () => Math.max(0, nextAllowedAt - Date.now());
  */
 export const runStarAction = async (
   task,
-  { label = "", onWait, onRetry, maxRetry = MAX_RETRY } = {},
+  { label = "", minGap = 0, onWait, onRetry, maxRetry = MAX_RETRY } = {},
 ) => {
   const run = async () => {
     for (let attempt = 0; ; attempt += 1) {
@@ -153,30 +189,19 @@ export const runStarAction = async (
         onWait?.(wait, label);
         await sleep(wait);
       }
-      // 放行时刻在链内唯一，串行保证不会出现两条同时越过冷却
-      nextAllowedAt = Date.now();
+      // 发送即占位：下一发从「这一发的发出时刻」起算，RTT 不叠加到间隔上
+      nextAllowedAt = Date.now() + gapMs(minGap) + EST_MARGIN;
       try {
         const res = await task();
-        okStreak += 1;
-        if (okStreak >= OK_BEFORE_SHRINK) {
-          okStreak = 0;
-          est = clampEst(est - EST_SHRINK);
-          persistEst();
-        }
-        scheduleNext();
+        noteHealthy();
         return res;
       } catch (error) {
-        // 业务拒绝（材料不足/满星）不该拉长间隔，按正常排期放行下一条
+        // 业务拒绝（材料不足/满星/状态不符）说明没被限频，按健康响应处理，原样抛出
         if (!isStarRateLimited(error)) {
-          okStreak = 0;
-          scheduleNext();
+          noteHealthy();
           throw error;
         }
-        // 限流：乘性放大间隔，让全局速率收敛到服务端真实阈值
-        okStreak = 0;
-        est = clampEst(est * EST_GROW);
-        persistEst();
-        scheduleNext();
+        noteRateLimited(minGap);
         if (attempt >= maxRetry) throw error;
         onRetry?.({ attempt: attempt + 1, waitMs: cooldownLeft(), label });
       }

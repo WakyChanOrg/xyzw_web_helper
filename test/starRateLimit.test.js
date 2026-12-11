@@ -71,3 +71,20 @@ test("业务拒绝原样抛出且不重试", async () => {
   );
   assert.equal(attempt, 1, "材料不足属于正常终止，不应重试");
 });
+
+test("业务性拒绝也算健康响应，间隔会向下收敛", async () => {
+  const before = starEstMs();
+  // 连续的业务拒绝（材料不足）说明服务端正常受理，不应拖慢节奏
+  for (let i = 0; i < 6; i++) {
+    await assert.rejects(
+      runStarAction(async () => {
+        throw new Error("600010 图鉴材料/点数不足");
+      }, {}),
+      /600010/,
+    );
+  }
+  assert.ok(
+    starEstMs() <= before,
+    `业务拒绝不应拉长间隔：${before} -> ${starEstMs()}`,
+  );
+});
