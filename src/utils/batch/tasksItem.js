@@ -352,7 +352,16 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+    /**
+     * 单账号执行体。
+     *
+     * 与原版唯一差别：账号之间改为**串行**调度（见函数末尾的 for 循环）。
+     * 原版是 `map` + `Promise.all` 并发，全局请求速率随勾选账号数线性放大，
+     * 服务端按来源限频（400340/400312/200400「操作太快」），后面的账号一上来就被挡，
+     * 于是出现「提示成功、但部分账号实际没跑」。串行之后全局压力恒等于单账号，
+     * 而单账号本来就是能正常出结果的。账号内部的节奏、判定、提示一律保持原样。
+     */
+    const runAccount = async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
@@ -422,9 +431,13 @@ export function createTasksItem(deps) {
         tokenStore.closeWebSocketConnection(tokenId);
         releaseConnectionSlot();
       }
-    });
+    };
 
-    await Promise.all(taskPromises);
+    // 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）
+    for (const tokenId of [...selectedTokens.value]) {
+      if (shouldStop.value) break;
+      await runAccount(tokenId);
+    }
     isRunning.value = false;
     currentRunningTokenId.value = null;
     message.success("批量英雄升星结束");
@@ -829,7 +842,16 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+    /**
+     * 单账号执行体。
+     *
+     * 与原版唯一差别：账号之间改为**串行**调度（见函数末尾的 for 循环）。
+     * 原版是 `map` + `Promise.all` 并发，全局请求速率随勾选账号数线性放大，
+     * 服务端按来源限频（400340/400312/200400「操作太快」），后面的账号一上来就被挡，
+     * 于是出现「提示成功、但部分账号实际没跑」。串行之后全局压力恒等于单账号，
+     * 而单账号本来就是能正常出结果的。账号内部的节奏、判定、提示一律保持原样。
+     */
+    const runAccount = async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
@@ -899,9 +921,13 @@ export function createTasksItem(deps) {
         tokenStore.closeWebSocketConnection(tokenId);
         releaseConnectionSlot();
       }
-    });
+    };
 
-    await Promise.all(taskPromises);
+    // 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）
+    for (const tokenId of [...selectedTokens.value]) {
+      if (shouldStop.value) break;
+      await runAccount(tokenId);
+    }
     isRunning.value = false;
     currentRunningTokenId.value = null;
     message.success("批量图鉴升星结束");
@@ -920,7 +946,16 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+    /**
+     * 单账号执行体。
+     *
+     * 与原版唯一差别：账号之间改为**串行**调度（见函数末尾的 for 循环）。
+     * 原版是 `map` + `Promise.all` 并发，全局请求速率随勾选账号数线性放大，
+     * 服务端按来源限频（400340/400312/200400「操作太快」），后面的账号一上来就被挡，
+     * 于是出现「提示成功、但部分账号实际没跑」。串行之后全局压力恒等于单账号，
+     * 而单账号本来就是能正常出结果的。账号内部的节奏、判定、提示一律保持原样。
+     */
+    const runAccount = async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
@@ -983,9 +1018,13 @@ export function createTasksItem(deps) {
         tokenStore.closeWebSocketConnection(tokenId);
         releaseConnectionSlot();
       }
-    });
+    };
 
-    await Promise.all(taskPromises);
+    // 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）
+    for (const tokenId of [...selectedTokens.value]) {
+      if (shouldStop.value) break;
+      await runAccount(tokenId);
+    }
     isRunning.value = false;
     currentRunningTokenId.value = null;
     message.success("批量领取图鉴奖励结束");
