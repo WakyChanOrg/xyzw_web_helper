@@ -54,13 +54,6 @@ export function createTasksItem(deps) {
     !(res && typeof res.code === "number" && res.code !== 0);
 
   /**
-   * 武将满星星级。实测（8181 号 107 吕布）star=30 即满星，服务端对满星武将的升星请求
-   * 一律回 20002「参数缺失或武将状态不符合条件」，所以拉 role 时直接按这个阈值滤掉，
-   * 连请求都不发——既省一次必然失败的请求，也不再刷「升星异常」的红字。
-   */
-  const HERO_MAX_STAR = 30;
-
-  /**
    * 升星类请求的节奏**全部**由 `utils/starRateLimit.js` 的跨账号闸门负责，循环里不再
    * 额外 sleep。历史坑：闸门 800ms + 本账号 300ms 两次等待是叠加的，单账号一轮 60 多个
    * 武将白白多花约 20 秒，且业务性失败还会把自适应间隔锁死在 800ms。
@@ -186,24 +179,6 @@ export function createTasksItem(deps) {
         maxRetry: STAR_MAX_RATE_RETRY,
       },
     );
-  };
-
-  /**
-   * 从失败响应体里挑出「数字型」字段，用来还原服务端说的「差多少 / 有多少」。
-   * `_handlePromiseResponse` 现在会把失败响应体挂在 `error.payload` 上（以前直接丢弃）。
-   * @param {Error} error 捕获到的异常
-   * @returns {string} 形如 `need=3 have=1` 的摘要；无可用字段时返回空串
-   */
-  const payloadHint = (error) => {
-    const p = error?.payload;
-    if (!p || typeof p !== "object" || Array.isArray(p)) return "";
-    const parts = [];
-    for (const [k, v] of Object.entries(p)) {
-      if (typeof v !== "number") continue;
-      parts.push(`${k}=${v}`);
-      if (parts.length >= 6) break;
-    }
-    return parts.join(" ");
   };
 
   const normalizeRedeemCodes = (codes) => {
@@ -377,204 +352,82 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
-    const summary = { upgraded: 0, idleAccounts: 0, failedAccounts: 0 };
-
-    const runAccount = async (tokenId) => {
+    const taskPromises = selectedTokens.value.map(async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
-      const tokenName = token?.name || tokenId;
-      let upgraded = 0;
-      let blocked = 0;
-      // 因「武将状态不支持升星」(20002) 被服务端挡下的个数，用于全部被拒时的诊断
-      let stateSkips = 0;
-      // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
-      let ownsSlot = false;
 
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== 开始英雄升星: ${tokenName} ===`,
+          message: `=== 开始英雄升星: ${token.name} ===`,
           type: "info",
         });
 
-        await ensureConnection(tokenId, 2, (owned) => {
-          ownsSlot = owned;
-        });
+        await ensureConnection(tokenId);
 
-        /**
-         * 只用「账号已拥有且未满星」的英雄做目标：
-         * - 未拥有的英雄发升星必定被拒，白跑请求还会触发「操作太快」限流；
-         * - 星级已顶格（star >= HERO_MAX_STAR，实测满星为 30）的武将再发必被 20002 拒绝，
-         *   干脆不发，省掉每个满星武将一次白请求。
-         * 拉取失败时退回完整字典，保证功能仍可执行（此时满星保护失效，靠 20002 静默跳过兜底）。
-         */
-        let targets = heroIds;
-        let heroStates = {};
-        let maxedCount = 0;
-        try {
-          const roleRes = await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "role_getroleinfo",
-            {},
-            15000,
-          );
-          const role = getResponseRole(roleRes);
-          heroStates = role?.heroes || {};
-          const owned = Object.keys(heroStates)
-            .map(Number)
-            .filter((id) => Number.isFinite(id) && id > 0);
-          if (owned.length > 0) {
-            const upgradable = owned.filter((id) => {
-              const h = heroStates[id] ?? heroStates[String(id)];
-              const star = Number(h?.star);
-              return !(Number.isFinite(star) && star >= HERO_MAX_STAR);
-            });
-            maxedCount = owned.length - upgradable.length;
-            targets = upgradable;
-          }
-        } catch (error) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${tokenName} 获取角色英雄失败，改为遍历全部英雄: ${error.message}`,
-            type: "warning",
-          });
-        }
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${tokenName} 待升星英雄 ${targets.length} 个${
-            maxedCount > 0 ? `（${maxedCount} 个已满星，跳过）` : ""
-          }`,
-          type: "info",
-        });
-
-        // 不再需要每请求 sleep：节奏由 starRateLimit 的全局闸门统一控制
-        for (const heroId of targets) {
+        for (const heroId of heroIds) {
           if (shouldStop.value) break;
 
-          // 每个英雄最多尝试 10 次升星：成功就继续，服务器拒绝（碎片不足/满星）就换下一个
+          // 每个英雄尝试最多10次升星（只要成功就继续，失败则跳过该英雄）
           for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
             try {
-              await sendStarCmdWithRetry(
+              const res = await tokenStore.sendMessageWithPromise(
                 tokenId,
                 "hero_heroupgradestar",
                 { heroId },
-                `${tokenName} 英雄ID:${heroId}`,
+                5000,
               );
+              const ok =
+                res &&
+                (res.code === 0 || res.success === true || res.result === 0);
 
-              // 成功不逐条提示：结束时由完成行统一报「成功 N 次」
-              upgraded++;
-            } catch (err) {
-              // 碎片不足 / 已满星 / 该武将状态不支持升星：都属正常终止，静默跳过该武将
-              const stop = describeStarStop(err);
-              if (!stop.expected) {
-                blocked++;
-                // 附上该武将当前状态，便于判断异常是满星、未进阶还是未拥有
-                const h = heroStates[heroId] || heroStates[String(heroId)];
-                const stateText = h
-                  ? `｜star=${h.star ?? "?"} level=${h.level ?? "?"} order=${h.order ?? "?"}`
-                  : "｜角色数据中找不到该武将";
+              if (ok) {
                 addLog({
                   time: new Date().toLocaleTimeString(),
-                  message: `${tokenName} 英雄ID:${heroId} 升星异常（${stop.reason}）${stateText}`,
-                  type: "warning",
+                  message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
+                  type: "success",
                 });
-              } else if (stop.kind === "state") {
-                // 状态不支持升星（例如星级/进阶已顶格的吕布）：按正常跳过处理，只计数不刷日志
-                stateSkips++;
+                // 成功了继续尝试下一级，直到失败或达到10次
+              } else {
+                // 失败说明无法继续升星（碎片不足或满星），跳出循环处理下一个英雄
+                throw new Error("升星失败");
               }
+            } catch (err) {
+              // 失败则停止当前英雄的升星尝试
               break;
             }
+            await new Promise((r) => setTimeout(r, delayConfig.action));
           }
         }
 
-        // 刷新角色数据，让界面上的星级同步
-        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
-
         tokenStatus.value[tokenId] = "completed";
-        summary.upgraded += upgraded;
-        if (upgraded === 0) summary.idleAccounts += 1;
-
-        /**
-         * 全部候选都被 20002 挡住 = 大概率是协议/参数层面的问题（不是个别武将状态），
-         * 必须显式告警，否则会被「正常跳过」静默掉，看起来就像什么都没做。
-         */
-        if (upgraded === 0 && stateSkips > 0 && stateSkips >= targets.length) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${tokenName} 全部 ${targets.length} 个武将都被服务端拒绝（20002 状态不符），疑似升星协议/参数变化，请反馈`,
-            type: "error",
-          });
-        }
-
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} === 英雄升星完成：成功 ${upgraded} 次${
-            blocked > 0 ? `，${blocked} 个异常` : ""
-          }${stateSkips > 0 ? `，${stateSkips} 个武将状态不支持升星已跳过` : ""}${
-            maxedCount > 0 ? `，${maxedCount} 个已满星未尝试` : ""
-          } ===`,
-          // 全部武将都已满星时「成功 0 次」是正常结论，不该标黄告警
-          type:
-            upgraded > 0 || (targets.length === 0 && maxedCount > 0)
-              ? "success"
-              : "warning",
+          message: `${token.name} === 英雄升星完成 ===`,
+          type: "success",
         });
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
-        summary.failedAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} 英雄升星失败: ${error.message}`,
+          message: `英雄升星失败: ${error.message}`,
           type: "error",
         });
       } finally {
-        if (ownsSlot) {
-          try {
-            tokenStore.closeWebSocketConnection(tokenId);
-          } finally {
-            releaseConnectionSlot();
-          }
-        }
+        tokenStore.closeWebSocketConnection(tokenId);
+        releaseConnectionSlot();
       }
-    };
+    });
 
-    /**
-     * 账号之间**串行**：一个账号跑完再跑下一个。
-     * 并发模型曾是「账号并行、账号内靠固定间隔控速」，全局请求速率会随勾选数线性放大，
-     * 服务端按来源限频（400340/200400）就把后面的账号全挡了——这正是「勾多个号只有第一个
-     * 真在跑」的根因。串行之后全局压力恒等于单账号，而单账号本来就能正常出结果。
-     */
-    for (const tokenId of [...selectedTokens.value]) {
-      if (shouldStop.value) break;
-      await runAccount(tokenId);
-    }
+    await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    // 提示必须反映真实战果：原来无论成败都弹 success，是「提示成功但账号没执行」的假象来源
-    if (summary.failedAccounts > 0) {
-      message.warning(
-        `批量英雄升星结束：${selectedTokens.value.length - summary.failedAccounts}/${selectedTokens.value.length} 个账号完成，共升星 ${summary.upgraded} 次，${summary.failedAccounts} 个账号失败（详见日志）`,
-      );
-    } else if (summary.upgraded === 0) {
-      message.warning(
-        `批量英雄升星结束：${selectedTokens.value.length} 个账号均无可升星武将（共 0 次成功）`,
-      );
-    } else {
-      message.success(
-        `批量英雄升星结束：${selectedTokens.value.length} 个账号共升星 ${summary.upgraded} 次${
-          summary.idleAccounts > 0
-            ? `，其中 ${summary.idleAccounts} 个账号无可升星武将`
-            : ""
-        }`,
-      );
-    }
+    message.success("批量英雄升星结束");
   };
 
   /**
@@ -976,254 +829,82 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
-    const summary = { upgraded: 0, idleAccounts: 0, failedAccounts: 0 };
-
-    const runAccount = async (tokenId) => {
+    const taskPromises = selectedTokens.value.map(async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
-      const tokenName = token?.name || tokenId;
-      let upgraded = 0;
-      let blocked = 0;
-      // 因「状态不支持升星」(20002) 被服务端挡下的条目数，用于全部被拒时的诊断
-      let stateSkips = 0;
-      // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
-      let ownsSlot = false;
 
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== 开始图鉴升星: ${tokenName} ===`,
+          message: `=== 开始图鉴升星: ${token.name} ===`,
           type: "info",
         });
 
-        await ensureConnection(tokenId, 2, (owned) => {
-          ownsSlot = owned;
-        });
+        await ensureConnection(tokenId);
 
-        /**
-         * 图鉴升星有**两套条目**，ID 空间不同、但都走 `book_upgrade`：
-         *   1) 武将图鉴 —— 键是武将ID（`role.heroes`，3 位，如 107）
-         *   2) 鱼灵图鉴 —— 键是鱼灵ID（`role.artifactBooks`，4 位，如 1604），
-         *      值为 `{ artifactId, claimedStar }`
-         * 3 位 / 4 位不会撞号，服务端按 ID 自己落到对应的图鉴条目上。
-         *
-         * 历史坑：原始代码与 `StarUpgradeCard.vue` 只遍历武将ID，鱼灵图鉴整段漏掉；
-         * 中间版本又只跑鱼灵、把武将图鉴漏掉。两段必须都跑。
-         */
-        const segments = [];
-        let bookStates = {};
-        try {
-          const roleRes = await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "role_getroleinfo",
-            {},
-            15000,
-          );
-          const role = getResponseRole(roleRes);
-          bookStates = role?.artifactBooks || {};
-          const heroBookIds = Object.keys(role?.heroes || {})
-            .map(Number)
-            .filter((id) => Number.isFinite(id) && id > 0)
-            .sort((a, b) => a - b);
-          const fishBookIds = Object.keys(bookStates)
-            .map(Number)
-            .filter((id) => Number.isFinite(id) && id > 0)
-            .sort((a, b) => a - b);
-          if (heroBookIds.length > 0) {
-            segments.push({ name: "武将图鉴", ids: heroBookIds });
-          }
-          if (fishBookIds.length > 0) {
-            segments.push({ name: "鱼灵图鉴", ids: fishBookIds });
-          }
-        } catch (error) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${tokenName} 获取角色图鉴失败: ${error.message}`,
-            type: "warning",
-          });
-        }
+        for (const heroId of heroIds) {
+          if (shouldStop.value) break;
 
-        // 兜底：图鉴列表拿不到时按英雄字典试一遍，至少不会整轮空跑（正常情况下不会走到）
-        if (segments.length === 0) {
-          segments.push({ name: "武将图鉴", ids: heroIds });
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${tokenName} 未取到图鉴列表，暂按英雄字典兜底（结果可能无效）`,
-            type: "warning",
-          });
-        }
-
-        const totalTargets = segments.reduce((n, s) => n + s.ids.length, 0);
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${tokenName} 待升星图鉴 ${totalTargets} 条（${segments
-            .map((s) => `${s.name} ${s.ids.length}`)
-            .join(" + ")}）`,
-          type: "info",
-        });
-
-        for (const segment of segments) {
-          /**
-           * 连续多少条「材料/点数不足」就判定该段点数已用尽。
-           * 图鉴升星消耗的是账号级的图鉴点数（点数由 `book_claimpointreward` 领），
-           * 一旦见底，后面的每一条都会回 600010。挨个白跑 60 多条既慢又毫无意义。
-           * 只在本段内提前结束，不影响下一段——两套图鉴可能各用各的点数。
-           */
-          const MATERIAL_STREAK_LIMIT = 8;
-          let materialStreak = 0;
-
-          for (const bookId of segment.ids) {
+          // 每个英雄尝试最多10次图鉴升星（只要成功就继续，失败则跳过该英雄）
+          for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
-            let upgradedThisBook = 0;
-            let stopKind = null;
+            try {
+              const res = await tokenStore.sendMessageWithPromise(
+                tokenId,
+                "book_upgrade",
+                { heroId },
+                5000,
+              );
+              const ok =
+                res &&
+                (res.code === 0 || res.success === true || res.result === 0);
 
-            // 每条图鉴最多连升 10 级（成功就继续，服务端拒绝就换下一条）
-            for (let i = 1; i <= 10; i++) {
-              if (shouldStop.value) break;
-
-              try {
-                await sendStarCmdWithRetry(
-                  tokenId,
-                  "book_upgrade",
-                  { heroId: bookId },
-                  `${tokenName} ${segment.name}${bookId}`,
-                );
-
-                // 成功不逐条提示：结束时由完成行统一报「成功 N 次」
-                upgraded++;
-                upgradedThisBook++;
-              } catch (err) {
-                // 点数/材料不足、已满星、状态不支持：都属正常终止，静默跳过该条图鉴
-                const stop = describeStarStop(err);
-                stopKind = stop.kind;
-                if (!stop.expected) {
-                  blocked++;
-                  const b =
-                    bookStates[bookId] || bookStates[String(bookId)] || null;
-                  addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${tokenName} ${segment.name}${bookId} 升星异常（${stop.reason}）${
-                      b ? `｜claimedStar=${b.claimedStar ?? "?"}` : ""
-                    }`,
-                    type: "warning",
-                  });
-                } else if (stop.kind === "state") {
-                  stateSkips++;
-                } else if (materialStreak === 0) {
-                  /**
-                   * 该段第一次因「材料/点数不足」停下时，把服务端回带的数字字段打一次。
-                   * 这是目前唯一能拿到「还差多少 / 有多少」的渠道，也是后续做真正数量预检的
-                   * 依据；只在每段首条出现，不会刷屏。
-                   */
-                  const hint = payloadHint(err);
-                  if (hint) {
-                    addLog({
-                      time: new Date().toLocaleTimeString(),
-                      message: `${tokenName} 服务端返回详情（${segment.name}${bookId}）：${hint}`,
-                      type: "info",
-                    });
-                  }
-                }
-                break;
+              if (ok) {
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 英雄ID:${heroId} 图鉴升星成功 (第${i}次)`,
+                  type: "success",
+                });
+                // 成功了继续尝试下一级，直到失败或达到10次
+              } else {
+                // 失败说明无法继续图鉴升星（碎片不足或满星），跳出循环处理下一个英雄
+                throw new Error("图鉴升星失败");
               }
-            }
-
-            if (upgradedThisBook > 0) {
-              materialStreak = 0;
-            } else if (stopKind === "material" || stopKind === "empty") {
-              materialStreak += 1;
-            } else {
-              materialStreak = 0;
-            }
-
-            if (materialStreak >= MATERIAL_STREAK_LIMIT) {
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${tokenName} ${segment.name} 连续 ${materialStreak} 条均提示材料/点数不足，判定点数已用尽，本段提前结束`,
-                type: "info",
-              });
+            } catch (err) {
+              // 失败则停止当前英雄的图鉴升星尝试
               break;
             }
+            await new Promise((r) => setTimeout(r, delayConfig.action));
           }
         }
 
-        // 刷新角色数据，让界面上的图鉴星级同步
-        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
-
         tokenStatus.value[tokenId] = "completed";
-        summary.upgraded += upgraded;
-        if (upgraded === 0) summary.idleAccounts += 1;
-
-        // 全部候选都被 20002 挡住，多半是协议/参数问题，必须显式告警，不能被「静默跳过」吞掉
-        if (upgraded === 0 && stateSkips > 0 && stateSkips >= totalTargets) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${tokenName} 全部 ${totalTargets} 条图鉴都被服务端拒绝（20002 状态不符），疑似图鉴升星协议/参数变化，请反馈`,
-            type: "error",
-          });
-        }
-
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} === 图鉴升星完成：成功 ${upgraded} 次${
-            blocked > 0 ? `，${blocked} 个异常` : ""
-          } ===`,
-          type: upgraded > 0 ? "success" : "warning",
+          message: `${token.name} === 图鉴升星完成 ===`,
+          type: "success",
         });
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
-        summary.failedAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} 图鉴升星失败: ${error.message}`,
+          message: `图鉴升星失败: ${error.message}`,
           type: "error",
         });
       } finally {
-        if (ownsSlot) {
-          try {
-            tokenStore.closeWebSocketConnection(tokenId);
-          } finally {
-            releaseConnectionSlot();
-          }
-        }
+        tokenStore.closeWebSocketConnection(tokenId);
+        releaseConnectionSlot();
       }
-    };
+    });
 
-    /**
-     * 账号之间**串行**：一个账号跑完再跑下一个。
-     * 并发模型曾是「账号并行、账号内靠固定间隔控速」，全局请求速率会随勾选数线性放大，
-     * 服务端按来源限频（400340/200400）就把后面的账号全挡了——这正是「勾多个号只有第一个
-     * 真在跑」的根因。串行之后全局压力恒等于单账号，而单账号本来就能正常出结果。
-     */
-    for (const tokenId of [...selectedTokens.value]) {
-      if (shouldStop.value) break;
-      await runAccount(tokenId);
-    }
+    await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    if (summary.failedAccounts > 0) {
-      message.warning(
-        `批量图鉴升星结束：${selectedTokens.value.length - summary.failedAccounts}/${selectedTokens.value.length} 个账号完成，共升星 ${summary.upgraded} 次，${summary.failedAccounts} 个账号失败（详见日志）`,
-      );
-    } else if (summary.upgraded === 0) {
-      message.warning(
-        `批量图鉴升星结束：${selectedTokens.value.length} 个账号均无可升星图鉴（共 0 次成功）`,
-      );
-    } else {
-      message.success(
-        `批量图鉴升星结束：${selectedTokens.value.length} 个账号共升星 ${summary.upgraded} 次${
-          summary.idleAccounts > 0
-            ? `，其中 ${summary.idleAccounts} 个账号无可升星图鉴`
-            : ""
-        }`,
-      );
-    }
+    message.success("批量图鉴升星结束");
   };
 
   /**
@@ -1239,121 +920,75 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
-    const summary = { claimed: 0, idleAccounts: 0, failedAccounts: 0 };
-
-    const runAccount = async (tokenId) => {
+    const taskPromises = selectedTokens.value.map(async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
-      const tokenName = token?.name || tokenId;
-      let claimed = 0;
-      // 停下来的原因（服务端业务码），只在一次都没领到时写进完成行，便于区分「真没奖励」和「接口变了」
-      let stopReason = null;
-      // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
-      let ownsSlot = false;
 
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== 开始领取图鉴奖励: ${tokenName} ===`,
+          message: `=== 开始领取图鉴奖励: ${token.name} ===`,
           type: "info",
         });
 
-        await ensureConnection(tokenId, 2, (owned) => {
-          ownsSlot = owned;
-        });
+        await ensureConnection(tokenId);
 
         for (let i = 1; i <= 10; i++) {
           if (shouldStop.value) break;
           try {
-            await sendStarCmdWithRetry(
+            const res = await tokenStore.sendMessageWithPromise(
               tokenId,
               "book_claimpointreward",
               {},
-              `${tokenName} 领取图鉴奖励`,
+              5000,
             );
+            const ok =
+              res &&
+              (res.code === 0 || res.success === true || res.result === 0);
 
-            // 成功不逐条提示：结束时由完成行统一报「成功 N 次」
-            claimed++;
-          } catch (err) {
-            // 没有可领奖励（600020 / 3500020 等）属正常终止：静默结束，只在真异常时提示
-            const stop = describeStarStop(err);
-            stopReason = stop.reason;
-            if (!stop.expected) {
+            if (ok) {
               addLog({
                 time: new Date().toLocaleTimeString(),
-                message: `${tokenName} 领取图鉴奖励异常（${stop.reason}）`,
-                type: "warning",
+                message: `${token.name} 领取图鉴奖励成功`,
+                type: "success",
               });
+            } else {
+              // 如果领取失败（比如没有奖励可领了），停止尝试
+              throw new Error("领取奖励失败");
             }
+          } catch (err) {
+            // 失败则停止尝试
             break;
           }
+          await new Promise((r) => setTimeout(r, delayConfig.action));
         }
 
-        // 刷新角色数据，让界面上的图鉴奖励状态同步
-        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
-
         tokenStatus.value[tokenId] = "completed";
-        summary.claimed += claimed;
-        if (claimed === 0) summary.idleAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} === 领取图鉴奖励完成：成功 ${claimed} 次${
-            claimed === 0 && stopReason ? `（${stopReason}）` : ""
-          } ===`,
-          type: claimed > 0 ? "success" : "warning",
+          message: `${token.name} === 领取图鉴奖励完成 ===`,
+          type: "success",
         });
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
-        summary.failedAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${tokenName} 领取图鉴奖励失败: ${error.message}`,
+          message: `领取图鉴奖励失败: ${error.message}`,
           type: "error",
         });
       } finally {
-        if (ownsSlot) {
-          try {
-            tokenStore.closeWebSocketConnection(tokenId);
-          } finally {
-            releaseConnectionSlot();
-          }
-        }
+        tokenStore.closeWebSocketConnection(tokenId);
+        releaseConnectionSlot();
       }
-    };
+    });
 
-    /**
-     * 账号之间**串行**：一个账号跑完再跑下一个。
-     * 并发模型曾是「账号并行、账号内靠固定间隔控速」，全局请求速率会随勾选数线性放大，
-     * 服务端按来源限频（400340/200400）就把后面的账号全挡了——这正是「勾多个号只有第一个
-     * 真在跑」的根因。串行之后全局压力恒等于单账号，而单账号本来就能正常出结果。
-     */
-    for (const tokenId of [...selectedTokens.value]) {
-      if (shouldStop.value) break;
-      await runAccount(tokenId);
-    }
+    await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    if (summary.failedAccounts > 0) {
-      message.warning(
-        `批量领取图鉴奖励结束：${selectedTokens.value.length - summary.failedAccounts}/${selectedTokens.value.length} 个账号完成，共领取 ${summary.claimed} 次，${summary.failedAccounts} 个账号失败（详见日志）`,
-      );
-    } else if (summary.claimed === 0) {
-      message.warning(
-        `批量领取图鉴奖励结束：${selectedTokens.value.length} 个账号均无可领奖励（共 0 次成功）`,
-      );
-    } else {
-      message.success(
-        `批量领取图鉴奖励结束：${selectedTokens.value.length} 个账号共领取 ${summary.claimed} 次${
-          summary.idleAccounts > 0
-            ? `，其中 ${summary.idleAccounts} 个账号无可领奖励`
-            : ""
-        }`,
-      );
-    }
+    message.success("批量领取图鉴奖励结束");
   };
 
   /**
