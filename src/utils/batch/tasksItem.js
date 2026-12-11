@@ -52,8 +52,59 @@ export function createTasksItem(deps) {
   const isCmdSuccess = (res) =>
     !(res && typeof res.code === "number" && res.code !== 0);
 
-  /** 升星类请求的最小间隔：过快会被服务端以 200400「操作太快」拒绝 */
-  const STAR_MIN_DELAY = 300;
+  /** 升星类请求的最小间隔：过快会被服务端以 400340「限频」拒绝 */
+  const STAR_MIN_DELAY = 800;
+
+  /**
+   * 限频类错误码：400340 实测为限频（参考 PeachInfoV2 的 RATE_LIMIT_CODE），
+   * 400312 / 200400 同样是「操作太快」，都属于「等一会儿再来」而非业务失败。
+   */
+  const RATE_LIMIT_CODES = ["400340", "400312", "200400"];
+  const isRateLimitError = (error) => {
+    const msg = error?.message || String(error || "");
+    return (
+      RATE_LIMIT_CODES.some((code) => msg.includes(code)) ||
+      msg.includes("操作太快") ||
+      msg.includes("操作过快")
+    );
+  };
+
+  /** 限频后重试的递增等待基数（2s / 4s / 6s） */
+  const STAR_RATE_RETRY_BASE = 2000;
+  const STAR_MAX_RATE_RETRY = 3;
+
+  /**
+   * 发送升星类命令，命中限频时退避重试，其它业务拒绝照常抛出。
+   * @param {string} tokenId 账号连接
+   * @param {string} cmd 协议命令
+   * @param {object} params 命令参数
+   * @param {string} label 日志前缀（如「角色名 武将ID:314」）
+   */
+  const sendStarCmdWithRetry = async (tokenId, cmd, params, label) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await tokenStore.sendMessageWithPromise(
+          tokenId,
+          cmd,
+          params,
+          8000,
+        );
+        if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
+        return res;
+      } catch (error) {
+        if (attempt >= STAR_MAX_RATE_RETRY || !isRateLimitError(error)) {
+          throw error;
+        }
+        const wait = STAR_RATE_RETRY_BASE * (attempt + 1);
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${label} 触发限频，等待 ${wait / 1000}s 后重试（${attempt + 1}/${STAR_MAX_RATE_RETRY}）`,
+          type: "warning",
+        });
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+  };
 
   const normalizeRedeemCodes = (codes) => {
     const rawCodes = Array.isArray(codes)
@@ -286,13 +337,12 @@ export function createTasksItem(deps) {
             if (shouldStop.value) break;
 
             try {
-              const res = await tokenStore.sendMessageWithPromise(
+              await sendStarCmdWithRetry(
                 tokenId,
                 "hero_heroupgradestar",
                 { heroId },
-                8000,
+                `${tokenName} 英雄ID:${heroId}`,
               );
-              if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
 
               upgraded++;
               addLog({
@@ -790,13 +840,12 @@ export function createTasksItem(deps) {
             if (shouldStop.value) break;
 
             try {
-              const res = await tokenStore.sendMessageWithPromise(
+              await sendStarCmdWithRetry(
                 tokenId,
                 "book_upgrade",
                 { heroId },
-                8000,
+                `${tokenName} 武将ID:${heroId}`,
               );
-              if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
 
               upgraded++;
               addLog({
@@ -882,13 +931,12 @@ export function createTasksItem(deps) {
         for (let i = 1; i <= 10; i++) {
           if (shouldStop.value) break;
           try {
-            const res = await tokenStore.sendMessageWithPromise(
+            await sendStarCmdWithRetry(
               tokenId,
               "book_claimpointreward",
               {},
-              8000,
+              `${tokenName} 领取图鉴奖励`,
             );
-            if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
 
             claimed++;
             addLog({
