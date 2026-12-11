@@ -769,11 +769,14 @@ export function createTasksItem(deps) {
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      const tokenName = token?.name || tokenId;
+      let upgraded = 0;
+      let blocked = 0;
 
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== 开始图鉴升星: ${token.name} ===`,
+          message: `=== 开始图鉴升星: ${tokenName}，候选 ${heroIds.length} 个 ===`,
           type: "info",
         });
 
@@ -782,7 +785,7 @@ export function createTasksItem(deps) {
         for (const heroId of heroIds) {
           if (shouldStop.value) break;
 
-          // 每个英雄尝试最多10次图鉴升星（只要成功就继续，失败则跳过该英雄）
+          // 每个武将尝试最多10次图鉴升星（成功就继续，服务器拒绝就换下一个）
           for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
@@ -795,14 +798,20 @@ export function createTasksItem(deps) {
               );
               if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
 
+              upgraded++;
               addLog({
                 time: new Date().toLocaleTimeString(),
-                message: `${token.name} 英雄ID:${heroId} 图鉴升星成功 (第${i}次)`,
+                message: `${tokenName} 武将ID:${heroId} 图鉴升星成功 (第${i}次)`,
                 type: "success",
               });
-              // 成功了继续尝试下一级，直到失败或达到10次
             } catch (err) {
-              // 失败说明无法继续图鉴升星（碎片不足或满星），跳出循环处理下一个英雄
+              // 服务器拒绝说明该武将图鉴已无法继续升星（碎片不足或满星）
+              blocked++;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${tokenName} 武将ID:${heroId} 停止图鉴升星（${err.message}）`,
+                type: "info",
+              });
               break;
             }
             await new Promise((r) =>
@@ -811,18 +820,21 @@ export function createTasksItem(deps) {
           }
         }
 
+        // 刷新角色数据，让界面上的图鉴星级同步
+        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
+
         tokenStatus.value[tokenId] = "completed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 图鉴升星完成 ===`,
-          type: "success",
+          message: `${tokenName} === 图鉴升星完成：成功 ${upgraded} 次，${blocked} 个武将无法继续 ===`,
+          type: upgraded > 0 ? "success" : "warning",
         });
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `图鉴升星失败: ${error.message}`,
+          message: `${tokenName} 图鉴升星失败: ${error.message}`,
           type: "error",
         });
       } finally {
@@ -855,11 +867,13 @@ export function createTasksItem(deps) {
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      const tokenName = token?.name || tokenId;
+      let claimed = 0;
 
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== 开始领取图鉴奖励: ${token.name} ===`,
+          message: `=== 开始领取图鉴奖励: ${tokenName} ===`,
           type: "info",
         });
 
@@ -876,13 +890,19 @@ export function createTasksItem(deps) {
             );
             if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
 
+            claimed++;
             addLog({
               time: new Date().toLocaleTimeString(),
-              message: `${token.name} 领取图鉴奖励成功`,
+              message: `${tokenName} 领取图鉴奖励成功 (第${i}次)`,
               type: "success",
             });
           } catch (err) {
-            // 领取失败（没有可领奖励）则停止尝试
+            // 没有可领奖励时服务端会拒绝，正常停止
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${tokenName} 停止领取（${err.message}）`,
+              type: "info",
+            });
             break;
           }
           await new Promise((r) =>
@@ -890,18 +910,21 @@ export function createTasksItem(deps) {
           );
         }
 
+        // 刷新角色数据，让界面上的图鉴奖励状态同步
+        await tokenStore.sendMessage(tokenId, "role_getroleinfo");
+
         tokenStatus.value[tokenId] = "completed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 领取图鉴奖励完成 ===`,
-          type: "success",
+          message: `${tokenName} === 领取图鉴奖励完成：成功 ${claimed} 次 ===`,
+          type: claimed > 0 ? "success" : "warning",
         });
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `领取图鉴奖励失败: ${error.message}`,
+          message: `${tokenName} 领取图鉴奖励失败: ${error.message}`,
           type: "error",
         });
       } finally {

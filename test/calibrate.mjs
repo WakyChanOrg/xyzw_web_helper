@@ -22,8 +22,10 @@ async function toBuffer(d) {
   if (Buffer.isBuffer(d)) return d;
   if (typeof d === "string") return Buffer.from(d, "binary");
   if (d instanceof ArrayBuffer) return Buffer.from(d);
-  if (ArrayBuffer.isView(d)) return Buffer.from(d.buffer, d.byteOffset, d.byteLength);
-  if (typeof d.arrayBuffer === "function") return Buffer.from(await d.arrayBuffer());
+  if (ArrayBuffer.isView(d))
+    return Buffer.from(d.buffer, d.byteOffset, d.byteLength);
+  if (typeof d.arrayBuffer === "function")
+    return Buffer.from(await d.arrayBuffer());
   return null;
 }
 
@@ -76,9 +78,20 @@ function send(cmd, params, timeoutMs = 3000) {
 const CASES = [
   ["不存在的命令", "artifact_zzz_nonexistent", {}],
   ["hero_heroupgradestar 空参数", "hero_heroupgradestar", {}],
-  ["hero_heroupgradestar 无效heroId", "hero_heroupgradestar", { heroId: 99999999 }],
+  [
+    "hero_heroupgradestar 无效heroId",
+    "hero_heroupgradestar",
+    { heroId: 99999999 },
+  ],
   ["hero_heroupgradelevel 空参数", "hero_heroupgradelevel", {}],
   ["book_upgrade 空参数", "book_upgrade", {}],
+  // 图鉴升星到底认哪个字段：空参数报 20002（参数缺失），
+  // 若某个字段名被服务端接受，错误码会变成「值无效」类的另一个码。
+  ["book_upgrade {heroId无效}", "book_upgrade", { heroId: 99999999 }],
+  ["book_upgrade {bookId无效}", "book_upgrade", { bookId: 999999 }],
+  ["book_upgrade {fishId无效}", "book_upgrade", { fishId: 999999 }],
+  ["book_upgrade {bookId+level}", "book_upgrade", { bookId: 999999, level: 1 }],
+  ["book_claimpointreward 空参数", "book_claimpointreward", {}],
   ["artifact_upgradestar 空参数", "artifact_upgradestar", {}],
   ["artifact_exchange 空参数", "artifact_exchange", {}],
   ["artifact_load 空参数", "artifact_load", {}],
