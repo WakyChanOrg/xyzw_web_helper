@@ -3224,16 +3224,11 @@ const getCurrentActivityWeek = computed(() => {
 });
 
 const isWeirdTowerActivityOpen = computed(() => {
-  if (getCurrentActivityWeek.value !== "黑市周") return false;
-
-  const now = new Date();
-  const day = now.getDay();
-  const hour = now.getHours();
-  // 如果是周五，必须在12点之后
-  if (day === 5) {
-    return hour >= 12;
-  }
-  return true;
+  // 活动周以「周五 12:00 为起点」按 21 天取模计算，边界已经由
+  // getCurrentActivityWeek 精确表达，不能再叠加"周五必须 12 点后"的判断：
+  // 黑市周的开放区间是 周五 12:00 → 下周五 12:00，周五 00:00~12:00 仍属于
+  // 上一个黑市周的最后半天，加这个判断会把每周最后 12 小时误判为关闭。
+  return getCurrentActivityWeek.value === "黑市周";
 });
 
 // 获取本月第四个周日的日期
