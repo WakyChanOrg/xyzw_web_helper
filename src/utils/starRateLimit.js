@@ -1,0 +1,197 @@
+/**
+ * 升星类命令（英雄升星 / 图鉴升星 / 图鉴领奖 / 鱼灵升星）的**跨账号**请求闸门。
+ *
+ * ## 为什么需要它
+ * 批量页面的并发模型是「一个账号一条 WebSocket，账号之间并行，账号内部靠
+ * `delayConfig.action` 固定 sleep 控速」。这个模型对单账号够用，但**多账号时全局
+ * 请求速率 = 账号数 × (1 / 单账号间隔)**，随勾选账号数线性放大：默认 actionDelay
+ * 300ms 时，两个账号就是 6.7 次/秒。服务端的频控（400340 / 400312 / 200400
+ * 「操作太快」）看的是这个全局速率，于是排在后面的账号第一个请求就被打回。
+ *
+ * 这类命令又恰好是全站请求量最大的：每个账号要遍历几十个武将、每个武将最多连升
+ * 10 次，量级是「开箱 / 钓鱼 / 招募」那类任务的几十倍。别的按钮用同一套并发模型
+ * 没事，只有升星这几个按钮多账号必翻车，根因就在这里。
+ *
+ * ## 做法
+ * 沿用仓库既有的 AIMD 自适应冷却思路（与 `utils/apexRateLimit.js` 同源）：
+ *   · 所有账号的升星请求进入**同一条全局串行链**，同一时刻只有一条在途；
+ *   · 任意两条之间保持一个**全局最小间隔** `est`，这个间隔不是凭感觉写死的常量，
+ *     而是按服务端反馈学习：被限流就乘性放大，连续成功就加性下调；
+ *   · 学习结果写 localStorage，跨会话沿用，下次不用重新撞限流。
+ *
+ * 效果：总速率被封顶在 1/est，与勾选的账号数**无关**——勾 1 个和勾 8 个，打给服务端
+ * 的瞬时压力一样。多账号不再是「抢带宽」，而是排队依次执行，因此不会再出现
+ * 「提示成功但一半账号没执行」。
+ */
+
+/** 全局最小间隔下限（ms）：实测单账号 300ms 就会撞限频，800ms 稳定，故地板取 400 不给更快 */
+const EST_FLOOR = 400;
+
+/** 全局最小间隔上限（ms）：超过 5s 多半是全局限流/异常，再拉长没有意义 */
+const EST_CEIL = 5000;
+
+/** 初始间隔（ms）：与历史实测「单账号 800ms 稳定」对齐 */
+const EST_DEFAULT = 800;
+
+/** 排期余量（ms）：贴边发送容易正好落在服务端冷却窗口上 */
+const EST_MARGIN = 150;
+
+/** 被限流后的乘性放大系数 */
+const EST_GROW = 1.8;
+
+/** 连续成功后每次下调的步长（ms） */
+const EST_SHRINK = 100;
+
+/** 连续成功多少次才下调一次（避免在阈值边界反复抖动） */
+const OK_BEFORE_SHRINK = 5;
+
+/** 单条命令被限流后的最大自动重试次数 */
+const MAX_RETRY = 4;
+
+/** 学习结果持久化键 */
+const STORE_KEY = "star:estInterval:v1";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 限流类错误码：400340 实测为限频；400312 / 200400 同为「操作太快」 */
+const RATE_LIMIT_CODES = ["400340", "400312", "200400"];
+
+/**
+ * 判断错误是否为服务端限流（而不是业务拒绝）。
+ * @param {unknown} error 捕获到的异常
+ * @returns {boolean} 属于限流时为 true
+ */
+export const isStarRateLimited = (error) => {
+  const msg = error && error.message ? error.message : String(error || "");
+  return (
+    RATE_LIMIT_CODES.some((code) => msg.includes(code)) ||
+    msg.includes("操作太快") ||
+    msg.includes("操作过快")
+  );
+};
+
+const clampEst = (val) =>
+  Math.min(EST_CEIL, Math.max(EST_FLOOR, Math.round(val)));
+
+const loadEst = () => {
+  try {
+    if (typeof localStorage === "undefined") return EST_DEFAULT;
+    const saved = Number(localStorage.getItem(STORE_KEY));
+    return Number.isFinite(saved) && saved > 0 ? clampEst(saved) : EST_DEFAULT;
+  } catch {
+    return EST_DEFAULT;
+  }
+};
+
+/** 当前学习到的全局最小间隔（ms） */
+let est = loadEst();
+/** 下一条允许发送的时刻（ms 时间戳） */
+let nextAllowedAt = 0;
+/** 连续成功次数 */
+let okStreak = 0;
+
+const persistEst = () => {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(STORE_KEY, String(est));
+    }
+  } catch {
+    /* localStorage 不可用时忽略，下次会话用初始值 */
+  }
+};
+
+/** 截至此刻还在排队的请求数（用于日志文案，判断是不是在排队） */
+let pending = 0;
+
+/** 全局串行链：同一时刻只允许一条升星命令在途 */
+let chain = Promise.resolve();
+
+/**
+ * 当前学习到的全局请求间隔（ms），供日志/调试展示。
+ * @returns {number} 间隔毫秒数
+ */
+export const starEstMs = () => est;
+
+/**
+ * 还有多少请求排在当前这条后面。
+ * @returns {number} 排队数
+ */
+export const starQueueDepth = () => pending;
+
+/** 按当前估计值排定下一次可发送时刻 */
+const scheduleNext = () => {
+  nextAllowedAt = Date.now() + est + EST_MARGIN;
+};
+
+/** 距离下一次允许发送还要等多久（ms） */
+const cooldownLeft = () => Math.max(0, nextAllowedAt - Date.now());
+
+/**
+ * 发送一条升星命令。
+ *
+ * 请求会进入全局串行链：先等全局冷却，再发送，收到响应后才放行下一条。
+ * 被限流（400340/400312/200400）时按学习到的间隔放大并自动重试；其它业务拒绝
+ * （碎片不足、已满星……）原样抛出，由调用方决定是否换下一个目标。
+ *
+ * @param {Function} task 实际发送函数，返回 Promise
+ * @param {object} [opt] 选项
+ * @param {string} [opt.label] 日志前缀（如「角色名 英雄ID:314」）
+ * @param {Function} [opt.onWait] 因全局冷却等待时的回调，参数为等待毫秒数
+ * @param {Function} [opt.onRetry] 命中限流准备重试时的回调，参数为 { attempt, waitMs }
+ * @param {number} [opt.maxRetry] 限流最大重试次数
+ * @returns {Promise<*>} task 的返回值
+ * @throws {Error} 重试耗尽或非限流错误时抛出原始异常
+ */
+export const runStarAction = async (
+  task,
+  { label = "", onWait, onRetry, maxRetry = MAX_RETRY } = {},
+) => {
+  const run = async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      const wait = cooldownLeft();
+      if (wait > 0) {
+        onWait?.(wait, label);
+        await sleep(wait);
+      }
+      // 放行时刻在链内唯一，串行保证不会出现两条同时越过冷却
+      nextAllowedAt = Date.now();
+      try {
+        const res = await task();
+        okStreak += 1;
+        if (okStreak >= OK_BEFORE_SHRINK) {
+          okStreak = 0;
+          est = clampEst(est - EST_SHRINK);
+          persistEst();
+        }
+        scheduleNext();
+        return res;
+      } catch (error) {
+        // 业务拒绝（材料不足/满星）不该拉长间隔，按正常排期放行下一条
+        if (!isStarRateLimited(error)) {
+          okStreak = 0;
+          scheduleNext();
+          throw error;
+        }
+        // 限流：乘性放大间隔，让全局速率收敛到服务端真实阈值
+        okStreak = 0;
+        est = clampEst(est * EST_GROW);
+        persistEst();
+        scheduleNext();
+        if (attempt >= maxRetry) throw error;
+        onRetry?.({ attempt: attempt + 1, waitMs: cooldownLeft(), label });
+      }
+    }
+  };
+
+  pending += 1;
+  const queued = chain.then(run, run);
+  chain = queued.then(
+    () => {
+      pending = Math.max(0, pending - 1);
+    },
+    () => {
+      pending = Math.max(0, pending - 1);
+    },
+  );
+  return queued;
+};

@@ -1,5 +1,6 @@
 import { HERO_DICT } from "@/utils/HeroList";
 import { PEACH_TASKS } from "@/utils/PeachTaskIds";
+import { runStarAction, starEstMs } from "@/utils/starRateLimit";
 
 /**
  * 开箱、钓鱼、招募类任务
@@ -52,8 +53,15 @@ export function createTasksItem(deps) {
   const isCmdSuccess = (res) =>
     !(res && typeof res.code === "number" && res.code !== 0);
 
-  /** 升星类请求的最小间隔：过快会被服务端以 400340「限频」拒绝 */
-  const STAR_MIN_DELAY = 800;
+  /**
+   * 本账号两条升星请求之间的最小间隔。
+   *
+   * 真正的全局节奏由 `utils/starRateLimit.js` 的跨账号闸门负责（默认 800ms，会按服务端
+   * 反馈自适应）。这里只保留一个很小的让出间隔：请求是在串行链外 sleep 的，不会占住
+   * 全局槽位，故不会拖慢其它账号；把它压在 800ms 只会让「全局 800ms + 本账号 800ms」
+   * 叠加，多账号时白白多花一倍时间。
+   */
+  const STAR_MIN_DELAY = 150;
 
   /**
    * 限频类错误码：400340 实测为限频（参考 PeachInfoV2 的 RATE_LIMIT_CODE），
@@ -69,9 +77,8 @@ export function createTasksItem(deps) {
     );
   };
 
-  /** 限频后重试的递增等待基数（2s / 4s / 6s） */
-  const STAR_RATE_RETRY_BASE = 2000;
-  const STAR_MAX_RATE_RETRY = 3;
+  /** 限频后的最大自动重试次数（退避节奏由全局闸门的自适应间隔决定） */
+  const STAR_MAX_RATE_RETRY = 4;
 
   /**
    * 把升星类错误翻译成人话。
@@ -90,21 +97,35 @@ export function createTasksItem(deps) {
     if (msg.includes("400160")) return { reason: "已满星", expected: true };
     if (msg.includes("400150"))
       return { reason: "该武将未装备鱼灵", expected: true };
+    // 600010 出现在图鉴模块：空参数报 20002（缺字段），带 heroId 后报 600010，
+    // 说明字段被接受、是「图鉴条件不满足」，按正常跳过处理
+    if (msg.includes("600010"))
+      return { reason: "图鉴材料/点数不足", expected: true };
+    // 注意 200020 是另一个码，必须先排除，否则会被下面的 20002 误吞
+    if (msg.includes("200020")) return { reason: msg, expected: false };
+    if (msg.includes("20002"))
+      return { reason: "参数或武将状态不符合升星条件", expected: false };
     if (isRateLimitError(error))
       return { reason: "重试后仍被限频", expected: false };
     return { reason: msg, expected: false };
   };
 
   /**
-   * 发送升星类命令，命中限频时退避重试，其它业务拒绝照常抛出。
+   * 发送升星类命令。
+   *
+   * 限频退避交给 `utils/starRateLimit.js` 的**跨账号全局闸门**：所有账号的升星请求排在
+   * 同一条串行链上，间隔按服务端反馈自适应。原先这里只有「本账号 sleep + 被打回后
+   * 2s/4s/6s 硬退避」——多账号并行时全局速率仍随账号数线性放大，后面的账号一上来
+   * 就被限流，正是「勾多个账号时部分账号实际没执行」的来源。
+   *
    * @param {string} tokenId 账号连接
    * @param {string} cmd 协议命令
    * @param {object} params 命令参数
    * @param {string} label 日志前缀（如「角色名 武将ID:314」）
    */
   const sendStarCmdWithRetry = async (tokenId, cmd, params, label) => {
-    for (let attempt = 0; ; attempt++) {
-      try {
+    return runStarAction(
+      async () => {
         const res = await tokenStore.sendMessageWithPromise(
           tokenId,
           cmd,
@@ -113,19 +134,28 @@ export function createTasksItem(deps) {
         );
         if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
         return res;
-      } catch (error) {
-        if (attempt >= STAR_MAX_RATE_RETRY || !isRateLimitError(error)) {
-          throw error;
-        }
-        const wait = STAR_RATE_RETRY_BASE * (attempt + 1);
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${label} 触发限频，等待 ${wait / 1000}s 后重试（${attempt + 1}/${STAR_MAX_RATE_RETRY}）`,
-          type: "warning",
-        });
-        await new Promise((r) => setTimeout(r, wait));
-      }
-    }
+      },
+      {
+        label,
+        // 只在排到较长冷却时才提示，避免每个请求刷一行日志
+        onWait: (wait) => {
+          if (wait < 1500) return;
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${label} 排队等待 ${(wait / 1000).toFixed(1)}s（全局间隔 ${(starEstMs() / 1000).toFixed(1)}s）`,
+            type: "info",
+          });
+        },
+        onRetry: ({ attempt, waitMs }) => {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${label} 触发限频（400340/200400），间隔放大到 ${(starEstMs() / 1000).toFixed(1)}s，${(waitMs / 1000).toFixed(1)}s 后重试（${attempt}/${STAR_MAX_RATE_RETRY}）`,
+            type: "warning",
+          });
+        },
+        maxRetry: STAR_MAX_RATE_RETRY,
+      },
+    );
   };
 
   const normalizeRedeemCodes = (codes) => {
@@ -299,6 +329,9 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
+    // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
+    const summary = { upgraded: 0, idleAccounts: 0, failedAccounts: 0 };
+
     const taskPromises = selectedTokens.value.map(async (tokenId) => {
       if (shouldStop.value) return;
 
@@ -307,6 +340,8 @@ export function createTasksItem(deps) {
       const tokenName = token?.name || tokenId;
       let upgraded = 0;
       let blocked = 0;
+      // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
+      let ownsSlot = false;
 
       try {
         addLog({
@@ -315,7 +350,9 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         /**
          * 只用「账号已拥有」的英雄做目标：
@@ -323,6 +360,7 @@ export function createTasksItem(deps) {
          * 拉取失败时退回完整字典，保证功能仍可执行。
          */
         let targets = heroIds;
+        let heroStates = {};
         try {
           const roleRes = await tokenStore.sendMessageWithPromise(
             tokenId,
@@ -331,7 +369,8 @@ export function createTasksItem(deps) {
             15000,
           );
           const role = getResponseRole(roleRes);
-          const owned = Object.keys(role?.heroes || {})
+          heroStates = role?.heroes || {};
+          const owned = Object.keys(heroStates)
             .map(Number)
             .filter((id) => Number.isFinite(id) && id > 0);
           if (owned.length > 0) targets = owned;
@@ -377,9 +416,14 @@ export function createTasksItem(deps) {
               const stop = describeStarStop(err);
               if (!stop.expected) {
                 blocked++;
+                // 附上该武将当前状态，便于判断异常是满星、未进阶还是未拥有
+                const h = heroStates[heroId] || heroStates[String(heroId)];
+                const stateText = h
+                  ? `｜star=${h.star ?? "?"} level=${h.level ?? "?"} order=${h.order ?? "?"}`
+                  : "｜角色数据中找不到该武将";
                 addLog({
                   time: new Date().toLocaleTimeString(),
-                  message: `${tokenName} 英雄ID:${heroId} 升星异常（${stop.reason}）`,
+                  message: `${tokenName} 英雄ID:${heroId} 升星异常（${stop.reason}）${stateText}`,
                   type: "warning",
                 });
               }
@@ -393,6 +437,8 @@ export function createTasksItem(deps) {
         await tokenStore.sendMessage(tokenId, "role_getroleinfo");
 
         tokenStatus.value[tokenId] = "completed";
+        summary.upgraded += upgraded;
+        if (upgraded === 0) summary.idleAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} === 英雄升星完成：成功 ${upgraded} 次${
@@ -403,21 +449,44 @@ export function createTasksItem(deps) {
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
+        summary.failedAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} 英雄升星失败: ${error.message}`,
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
       }
     });
 
     await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量英雄升星结束");
+    // 提示必须反映真实战果：原来无论成败都弹 success，是「提示成功但账号没执行」的假象来源
+    if (summary.failedAccounts > 0) {
+      message.warning(
+        `批量英雄升星结束：${selectedTokens.value.length - summary.failedAccounts}/${selectedTokens.value.length} 个账号完成，共升星 ${summary.upgraded} 次，${summary.failedAccounts} 个账号失败（详见日志）`,
+      );
+    } else if (summary.upgraded === 0) {
+      message.warning(
+        `批量英雄升星结束：${selectedTokens.value.length} 个账号均无可升星武将（共 0 次成功）`,
+      );
+    } else {
+      message.success(
+        `批量英雄升星结束：${selectedTokens.value.length} 个账号共升星 ${summary.upgraded} 次${
+          summary.idleAccounts > 0
+            ? `，其中 ${summary.idleAccounts} 个账号无可升星武将`
+            : ""
+        }`,
+      );
+    }
   };
 
   /**
@@ -499,6 +568,7 @@ export function createTasksItem(deps) {
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      let ownsSlot = false;
 
       try {
         addLog({
@@ -507,7 +577,9 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         const fetchRole = async () => {
           const res = await tokenStore.sendMessageWithPromise(
@@ -778,8 +850,13 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
       }
     });
 
@@ -802,6 +879,9 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
+    // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
+    const summary = { upgraded: 0, idleAccounts: 0, failedAccounts: 0 };
+
     const taskPromises = selectedTokens.value.map(async (tokenId) => {
       if (shouldStop.value) return;
 
@@ -810,17 +890,52 @@ export function createTasksItem(deps) {
       const tokenName = token?.name || tokenId;
       let upgraded = 0;
       let blocked = 0;
+      // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
+      let ownsSlot = false;
 
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `=== 开始图鉴升星: ${tokenName}，候选 ${heroIds.length} 个 ===`,
+          message: `=== 开始图鉴升星: ${tokenName} ===`,
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
-        for (const heroId of heroIds) {
+        /**
+         * 只遍历账号已拥有的武将：未拥有武将的图鉴请求必然被拒，白白消耗限频配额。
+         * 拉取失败时退回完整字典，保证功能仍可执行。
+         */
+        let targets = heroIds;
+        try {
+          const roleRes = await tokenStore.sendMessageWithPromise(
+            tokenId,
+            "role_getroleinfo",
+            {},
+            15000,
+          );
+          const role = getResponseRole(roleRes);
+          const owned = Object.keys(role?.heroes || {})
+            .map(Number)
+            .filter((id) => Number.isFinite(id) && id > 0);
+          if (owned.length > 0) targets = owned;
+        } catch (error) {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokenName} 获取角色武将失败，改为遍历全部武将: ${error.message}`,
+            type: "warning",
+          });
+        }
+
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${tokenName} 待升星图鉴 ${targets.length} 个`,
+          type: "info",
+        });
+
+        for (const heroId of targets) {
           if (shouldStop.value) break;
 
           // 每个武将尝试最多10次图鉴升星（成功就继续，服务器拒绝就换下一个）
@@ -864,6 +979,8 @@ export function createTasksItem(deps) {
         await tokenStore.sendMessage(tokenId, "role_getroleinfo");
 
         tokenStatus.value[tokenId] = "completed";
+        summary.upgraded += upgraded;
+        if (upgraded === 0) summary.idleAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} === 图鉴升星完成：成功 ${upgraded} 次${
@@ -874,21 +991,43 @@ export function createTasksItem(deps) {
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
+        summary.failedAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} 图鉴升星失败: ${error.message}`,
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
       }
     });
 
     await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量图鉴升星结束");
+    if (summary.failedAccounts > 0) {
+      message.warning(
+        `批量图鉴升星结束：${selectedTokens.value.length - summary.failedAccounts}/${selectedTokens.value.length} 个账号完成，共升星 ${summary.upgraded} 次，${summary.failedAccounts} 个账号失败（详见日志）`,
+      );
+    } else if (summary.upgraded === 0) {
+      message.warning(
+        `批量图鉴升星结束：${selectedTokens.value.length} 个账号均无可升星图鉴（共 0 次成功）`,
+      );
+    } else {
+      message.success(
+        `批量图鉴升星结束：${selectedTokens.value.length} 个账号共升星 ${summary.upgraded} 次${
+          summary.idleAccounts > 0
+            ? `，其中 ${summary.idleAccounts} 个账号无可升星图鉴`
+            : ""
+        }`,
+      );
+    }
   };
 
   /**
@@ -904,6 +1043,9 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
+    // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
+    const summary = { claimed: 0, idleAccounts: 0, failedAccounts: 0 };
+
     const taskPromises = selectedTokens.value.map(async (tokenId) => {
       if (shouldStop.value) return;
 
@@ -911,6 +1053,8 @@ export function createTasksItem(deps) {
       const token = tokens.value.find((t) => t.id === tokenId);
       const tokenName = token?.name || tokenId;
       let claimed = 0;
+      // 只有本次任务真正占用了连接槽位才允许归还，否则会把别的账号的配额“透掉”
+      let ownsSlot = false;
 
       try {
         addLog({
@@ -919,7 +1063,9 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         for (let i = 1; i <= 10; i++) {
           if (shouldStop.value) break;
@@ -958,6 +1104,8 @@ export function createTasksItem(deps) {
         await tokenStore.sendMessage(tokenId, "role_getroleinfo");
 
         tokenStatus.value[tokenId] = "completed";
+        summary.claimed += claimed;
+        if (claimed === 0) summary.idleAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} === 领取图鉴奖励完成：成功 ${claimed} 次 ===`,
@@ -966,21 +1114,43 @@ export function createTasksItem(deps) {
       } catch (error) {
         console.error(error);
         tokenStatus.value[tokenId] = "failed";
+        summary.failedAccounts += 1;
         addLog({
           time: new Date().toLocaleTimeString(),
           message: `${tokenName} 领取图鉴奖励失败: ${error.message}`,
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
       }
     });
 
     await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量领取图鉴奖励结束");
+    if (summary.failedAccounts > 0) {
+      message.warning(
+        `批量领取图鉴奖励结束：${selectedTokens.value.length - summary.failedAccounts}/${selectedTokens.value.length} 个账号完成，共领取 ${summary.claimed} 次，${summary.failedAccounts} 个账号失败（详见日志）`,
+      );
+    } else if (summary.claimed === 0) {
+      message.warning(
+        `批量领取图鉴奖励结束：${selectedTokens.value.length} 个账号均无可领奖励（共 0 次成功）`,
+      );
+    } else {
+      message.success(
+        `批量领取图鉴奖励结束：${selectedTokens.value.length} 个账号共领取 ${summary.claimed} 次${
+          summary.idleAccounts > 0
+            ? `，其中 ${summary.idleAccounts} 个账号无可领奖励`
+            : ""
+        }`,
+      );
+    }
   };
 
   /**
