@@ -293,13 +293,24 @@ export function createTasksItem(deps) {
   /**
    * 批量鱼灵升星
    *
-   * 协议：artifact_upgradestar，body 为 { heroId, itemId }
-   *   - itemId 必须等于该武将当前的 heroes[heroId].artifactId
-   *   - 只传 itemId 或参数名不符，服务端一律返回 400080
+   * 协议：artifact_upgradestar，body 为 { heroId }
+   *   - 实测服务端只认 heroId，itemId 传什么都被忽略；
+   *     缺 heroId 返回 400080，武将没装备鱼灵返回 400150。
    *
-   * 星级来源：itemId 末位（1~5，5 为满星）
-   * 服务端只使用 heroId，itemId 会被忽略，所以升星后不需要重拉角色数据。
-   * 高频请求会返回 200400「操作太快」，统一由 sendArtifactCmd 退避重试。
+   * 星级来源：itemId 末位（1~5，5 为满星；实测 16041 升一级变 16042）。
+   *   注意 artifactBooks 里的 claimedStar 是图鉴领取等级，与当前星级不一致
+   *   （实测 claimedStar=4 时 itemId 已末位 5），不能用来判星级。
+   *
+   * 两阶段：
+   *   A. 武将已装备的鱼灵 —— 直接 artifact_upgradestar { heroId }
+   *   B. 仓库未装备的鱼灵 —— 协议只认 heroId，必须先 artifact_load 到空槽武将，
+   *      升完立即 artifact_unload 还原
+   *
+   * 省请求：
+   *   - 满星（末位 5）与库存不足的直接跳过，不发任何请求；
+   *   - 循环次数按当前星级收敛（3星最多再升2级），避免升满后多打一次 400160；
+   *   - 同 itemId 的多把鱼灵共用库存池，避免重复消耗。
+   *   高频请求仍可能返回 200400「操作太快」，由 sendArtifactCmd 退避重试。
    *
    * 服务端错误码（均视为“跳过”，不中断任务）：
    *   400000 材料不足 / 400150 该武将未装备鱼灵 / 400160 已满星
@@ -308,6 +319,40 @@ export function createTasksItem(deps) {
 
   /** 鱼灵操作最小间隔：服务端对高频请求会返回 200400「操作太快」 */
   const ARTIFACT_MIN_DELAY = 600;
+
+  /**
+   * 各图鉴系列的升星消耗（每升一级需要的同星本体数量）。
+   * 依据游戏品质规则：红/专属 1、橙 2、紫 5、蓝 20；
+   * 实测 16xx（蓝）升一级库存 65→44，扣掉装备占用的 1 个正好消耗 20，与表一致。
+   *
+   * 作用：装备到武将之前先判断库存，不够就直接跳过，
+   * 避免「装备→必然失败→卸下」这三次无谓请求。
+   */
+  const ARTIFACT_UPGRADE_COST = {
+    11: 1,
+    12: 1,
+    13: 1,
+    14: 2,
+    15: 5,
+    16: 20,
+  };
+  /** 未知系列按中位值保守处理，宁可少跑也不白跑 */
+  const ARTIFACT_DEFAULT_COST = 5;
+
+  const upgradeCostOf = (itemId) => {
+    const prefix = String(itemId).slice(0, 2);
+    return ARTIFACT_UPGRADE_COST[prefix] ?? ARTIFACT_DEFAULT_COST;
+  };
+
+  /**
+   * 从 itemId 末位取当前星级（1~5，5 为满星）。
+   * 实测 16041 升一级后变 16042，即末位就是星级。
+   * 末位不在 1~5 时返回 0，表示无法识别，调用方退回“交给服务端判定”的老逻辑。
+   */
+  const artifactStarOf = (itemId) => {
+    const star = Number(String(itemId).slice(-1));
+    return star >= 1 && star <= ARTIFACT_MAX_STAR ? star : 0;
+  };
 
   /**
    * 发送鱼灵相关命令，遇到 200400 限流自动退避重试。
@@ -372,22 +417,11 @@ export function createTasksItem(deps) {
           return getResponseRole(res);
         };
 
-        /** artifactId -> 当前星级（claimedStar） */
-        const buildStarMap = (role) => {
-          const map = {};
-          for (const value of Object.values(role?.artifactBooks || {})) {
-            if (value?.artifactId !== undefined) {
-              map[String(value.artifactId)] = value?.claimedStar ?? 0;
-            }
-          }
-          return map;
-        };
-
         /** 收集全部「已装备鱼灵」的武将
-         *  不按 claimedStar 预筛：实测 claimedStar 与实际星级可能不一致
-         *  （例：claimedStar=4 实际已是满星），是否可升一律交给服务端判定。 */
+         *  星级一律取 itemId 末位（实测可靠），不用 artifactBooks 的 claimedStar
+         *  —— claimedStar 是图鉴领取等级，与当前星级可能不一致。 */
         const collectTargets = (role) => {
-          const starMap = buildStarMap(role);
+          const items = role?.items || {};
           const list = [];
           for (const [heroId, hero] of Object.entries(role?.heroes || {})) {
             const itemId = hero?.artifactId;
@@ -395,7 +429,9 @@ export function createTasksItem(deps) {
             list.push({
               heroId: Number(heroId),
               itemId,
-              star: starMap[String(itemId)] ?? 0,
+              star: artifactStarOf(itemId),
+              quantity: items[String(itemId)]?.quantity ?? 0,
+              cost: upgradeCostOf(itemId),
             });
           }
           return list;
@@ -407,9 +443,14 @@ export function createTasksItem(deps) {
         }
 
         const targets = collectTargets(role);
+        const maxStarTargets = targets.filter(
+          (t) => t.star === ARTIFACT_MAX_STAR,
+        ).length;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} 可升星鱼灵: ${targets.length} 个`,
+          message: `${token.name} 装备中鱼灵: ${targets.length} 个${
+            maxStarTargets > 0 ? `（其中 ${maxStarTargets} 个已满星）` : ""
+          }`,
           type: "info",
         });
 
@@ -420,13 +461,53 @@ export function createTasksItem(deps) {
           ARTIFACT_MIN_DELAY,
         );
 
+        // 库存池：itemId -> 剩余可用本体数。
+        // 多个武将可能装备了同 itemId 的鱼灵，它们共用同一批材料，
+        // 若各自按完整库存计算会重复消耗，第二个武将必然撞上 400000。
+        const stockPool = new Map();
+
         for (const target of targets) {
           if (shouldStop.value) break;
 
+          const poolKey = String(target.itemId);
+          if (!stockPool.has(poolKey)) {
+            stockPool.set(poolKey, target.quantity);
+          }
+
+          // 满星（末位 5）不可能再升，直接跳过，省掉那次必然 400160 的请求
+          const star = artifactStarOf(target.itemId);
+          if (star === ARTIFACT_MAX_STAR) {
+            skippedCount++;
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 武将${target.heroId} 鱼灵${target.itemId} 已是 ${ARTIFACT_MAX_STAR} 星满星，跳过`,
+              type: "info",
+            });
+            continue;
+          }
+
+          // 库存不够就直接跳过，不白发一次必然失败的请求
+          let remaining = stockPool.get(poolKey);
+          if (remaining < target.cost) {
+            skippedCount++;
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 武将${target.heroId} 鱼灵${target.itemId} 库存不足(需${target.cost}，有${remaining})，跳过`,
+              type: "info",
+            });
+            continue;
+          }
+
+          // 末位可识别时按星级收敛循环次数（1星最多升4级，4星最多升1级），
+          // 避免升到满星后还多打一次必然 400160 的请求。
+          const maxSteps =
+            star > 0 ? ARTIFACT_MAX_STAR - star : ARTIFACT_MAX_STAR - 1;
+
           // itemId 会被服务端忽略，只需 heroId；
           // 也不必每升一级就重拉 role 去更新 itemId，省掉一半请求量。
-          for (let step = 0; step < ARTIFACT_MAX_STAR - 1; step++) {
+          for (let step = 0; step < maxSteps; step++) {
             if (shouldStop.value) break;
+            if (remaining < target.cost) break;
 
             try {
               await sendArtifactCmd(
@@ -437,9 +518,11 @@ export function createTasksItem(deps) {
               );
 
               upgradedCount++;
+              remaining -= target.cost;
+              stockPool.set(poolKey, remaining);
               addLog({
                 time: new Date().toLocaleTimeString(),
-                message: `${token.name} 武将${target.heroId} 鱼灵升星成功`,
+                message: `${token.name} 武将${target.heroId} 鱼灵升星成功（剩余本体${remaining}）`,
                 type: "success",
               });
             } catch (err) {
@@ -476,18 +559,33 @@ export function createTasksItem(deps) {
 
         // 可升星的库存鱼灵：itemId 末位是星级，1~4 才可升
         const stockCandidates = [];
+        let stockInsufficient = 0;
         for (const [idStr, item] of Object.entries(role?.items || {})) {
-          if ((item?.quantity ?? 0) <= 0) continue;
+          const quantity = item?.quantity ?? 0;
+          if (quantity <= 0) continue;
           if (equippedIds.has(idStr)) continue;
           if (!isArtifactItem(idStr)) continue;
-          const star = Number(idStr.slice(-1));
+
+          const itemId = Number(idStr);
+          const star = artifactStarOf(itemId);
           if (star < 1 || star >= ARTIFACT_MAX_STAR) continue;
-          stockCandidates.push({ itemId: Number(idStr), star });
+
+          const cost = upgradeCostOf(itemId);
+          // 装备本身要占用 1 个本体，所以至少需要 cost + 1 才值得装备
+          if (quantity < cost + 1) {
+            stockInsufficient++;
+            continue;
+          }
+          stockCandidates.push({ itemId, star, quantity, cost });
         }
 
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} 仓库可升星鱼灵: ${stockCandidates.length} 个`,
+          message: `${token.name} 仓库可升星鱼灵: ${stockCandidates.length} 个${
+            stockInsufficient > 0
+              ? `（另有 ${stockInsufficient} 个库存不足已跳过）`
+              : ""
+          }`,
           type: "info",
         });
 
@@ -511,6 +609,8 @@ export function createTasksItem(deps) {
         for (const candidate of stockCandidates) {
           if (shouldStop.value || !holderHeroId) break;
 
+          // 装备会先占用 1 个本体，剩下的才是可消耗材料
+          let remaining = candidate.quantity - 1;
           let equipped = false;
           try {
             await sendArtifactCmd(
@@ -521,8 +621,12 @@ export function createTasksItem(deps) {
             );
             equipped = true;
 
-            for (let step = 0; step < ARTIFACT_MAX_STAR - 1; step++) {
+            // 按候选星级收敛循环次数：3星最多再升2级，4星最多再升1级，
+            // 不会升到满星后还多打一次必然 400160 的请求。
+            const maxSteps = ARTIFACT_MAX_STAR - candidate.star;
+            for (let step = 0; step < maxSteps; step++) {
               if (shouldStop.value) break;
+              if (remaining < candidate.cost) break;
 
               await sendArtifactCmd(
                 tokenId,
@@ -532,9 +636,10 @@ export function createTasksItem(deps) {
               );
 
               upgradedCount++;
+              remaining -= candidate.cost;
               addLog({
                 time: new Date().toLocaleTimeString(),
-                message: `${token.name} 仓库鱼灵${candidate.itemId} 升星成功（临时装备于武将${holderHeroId}）`,
+                message: `${token.name} 仓库鱼灵${candidate.itemId} 升星成功（临时装备于武将${holderHeroId}，剩余本体${remaining}）`,
                 type: "success",
               });
 

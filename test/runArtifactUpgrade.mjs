@@ -14,6 +14,19 @@ import { readFileSync } from "node:fs";
 import { bon, encode, getEnc, parse } from "../src/utils/bonProtocol.js";
 
 const MAX_STAR = 5;
+
+// 与 tasksItem.js 保持一致：各图鉴系列每升一级消耗的同星本体数
+const UPGRADE_COST = { 11: 1, 12: 1, 13: 1, 14: 2, 15: 5, 16: 20 };
+const DEFAULT_COST = 5;
+const upgradeCostOf = (itemId) =>
+  UPGRADE_COST[String(itemId).slice(0, 2)] ?? DEFAULT_COST;
+
+// 末位即星级（实测 16041 -> 16042），末位不在 1~5 返回 0 表示无法识别
+const artifactStarOf = (itemId) => {
+  const star = Number(String(itemId).slice(-1));
+  return star >= 1 && star <= MAX_STAR ? star : 0;
+};
+
 const arg = process.argv[2];
 const dryRun = process.argv.includes("--dry-run");
 if (!arg) {
@@ -112,12 +125,20 @@ function buildStarMap(role) {
 
 function collectTargets(role) {
   const starMap = buildStarMap(role);
+  const items = role?.items || {};
   const list = [];
   for (const [heroId, hero] of Object.entries(role?.heroes || {})) {
     const itemId = hero?.artifactId;
     if (!itemId || itemId <= 0) continue;
-    // 与卡片一致：不按 claimedStar 预筛，交给服务端判定
-    list.push({ heroId: Number(heroId), itemId, star: starMap[String(itemId)] ?? 0 });
+    // 星级取 itemId 末位；claimedStar 是图鉴领取等级，仅作对照打印
+    list.push({
+      heroId: Number(heroId),
+      itemId,
+      star: artifactStarOf(itemId),
+      claimedStar: starMap[String(itemId)] ?? 0,
+      quantity: items[String(itemId)]?.quantity ?? 0,
+      cost: upgradeCostOf(itemId),
+    });
   }
   return list;
 }
@@ -142,9 +163,24 @@ ws.addEventListener("open", async () => {
   console.log(`角色: ${role.name}  武将数: ${Object.keys(role.heroes || {}).length}`);
 
   const targets = collectTargets(role);
-  console.log(`\n【武将身上】可处理鱼灵: ${targets.length} 个`);
+  console.log(`\n【武将身上】鱼灵: ${targets.length} 个`);
+  let heroInsufficient = 0;
+  let heroMaxStar = 0;
   for (const t of targets) {
-    console.log(`  heroId=${t.heroId} itemId=${t.itemId} 当前${t.star}星`);
+    const isMax = t.star === MAX_STAR;
+    const ok = t.quantity >= t.cost;
+    if (isMax) heroMaxStar++;
+    else if (!ok) heroInsufficient++;
+    console.log(
+      `  heroId=${t.heroId} itemId=${t.itemId} ${t.star}星(claimed ${t.claimedStar}) 库存${t.quantity} 单次耗${t.cost} ${
+        isMax ? "→ 已满星跳过" : ok ? "→ 可升星" : "→ 库存不足跳过"
+      }`,
+    );
+  }
+  if (heroMaxStar + heroInsufficient > 0) {
+    console.log(
+      `  其中 ${heroMaxStar} 个已满星、${heroInsufficient} 个库存不足，均不会发出任何请求`,
+    );
   }
 
   // ===== 仓库（未装备）鱼灵 =====
@@ -160,17 +196,33 @@ ws.addEventListener("open", async () => {
       .map((id) => String(id)),
   );
   const stockCandidates = [];
+  let stockInsufficient = 0;
   for (const [idStr, item] of Object.entries(role.items || {})) {
-    if ((item?.quantity ?? 0) <= 0) continue;
+    const quantity = item?.quantity ?? 0;
+    if (quantity <= 0) continue;
     if (equippedIds.has(idStr)) continue;
     if (!isArtifactItem(idStr)) continue;
-    const star = Number(idStr.slice(-1));
+    const star = artifactStarOf(Number(idStr));
     if (star < 1 || star >= MAX_STAR) continue;
-    stockCandidates.push({ itemId: Number(idStr), star, quantity: item.quantity });
+    const itemId = Number(idStr);
+    const cost = upgradeCostOf(itemId);
+    // 装备本身占用 1 个本体，至少需要 cost + 1 才值得装备
+    if (quantity < cost + 1) {
+      stockInsufficient++;
+      console.log(
+        `  itemId=${itemId} ${star}星 库存${quantity} 单次耗${cost} → 不够装备+升星，跳过`,
+      );
+      continue;
+    }
+    stockCandidates.push({ itemId, star, quantity, cost });
   }
-  console.log(`\n【仓库】可升星鱼灵: ${stockCandidates.length} 个`);
+  console.log(
+    `\n【仓库】可升星鱼灵: ${stockCandidates.length} 个${
+      stockInsufficient > 0 ? `（另有 ${stockInsufficient} 个库存不足已跳过）` : ""
+    }`,
+  );
   for (const c of stockCandidates) {
-    console.log(`  itemId=${c.itemId} ${c.star}星 库存${c.quantity}`);
+    console.log(`  itemId=${c.itemId} ${c.star}星 库存${c.quantity} 单次耗${c.cost}`);
   }
 
   if (dryRun) {
@@ -181,9 +233,36 @@ ws.addEventListener("open", async () => {
   let upgraded = 0;
   let skipped = 0;
 
+  // 库存池：多个武将装备同 itemId 时共用一批材料
+  const stockPool = new Map();
+
   for (const target of targets) {
+    const poolKey = String(target.itemId);
+    if (!stockPool.has(poolKey)) stockPool.set(poolKey, target.quantity);
+
+    // 满星不再尝试
+    if (target.star === MAX_STAR) {
+      console.log(
+        `  武将${target.heroId} 鱼灵${target.itemId} 已是 ${MAX_STAR} 星满星，跳过`,
+      );
+      skipped++;
+      continue;
+    }
+
+    // 与卡片一致：库存不够直接跳过，不白发必然失败的请求
+    let remaining = stockPool.get(poolKey);
+    if (remaining < target.cost) {
+      console.log(
+        `  武将${target.heroId} 鱼灵${target.itemId} 库存不足(需${target.cost}，有${remaining})，跳过`,
+      );
+      skipped++;
+      continue;
+    }
+
+    const maxSteps = target.star > 0 ? MAX_STAR - target.star : MAX_STAR - 1;
     let itemId = target.itemId;
-    for (let step = 0; step < MAX_STAR - 1; step++) {
+    for (let step = 0; step < maxSteps; step++) {
+      if (remaining < target.cost) break;
       await sleep(400);
       const r = await call("artifact_upgradestar", {
         heroId: target.heroId,
@@ -201,7 +280,11 @@ ws.addEventListener("open", async () => {
       }
 
       upgraded++;
-      console.log(`  武将${target.heroId} 鱼灵${itemId} 升星成功`);
+      remaining -= target.cost;
+      stockPool.set(poolKey, remaining);
+      console.log(
+        `  武将${target.heroId} 鱼灵${itemId} 升星成功（剩余本体${remaining}）`,
+      );
 
       // 升星后重新取数据
       await sleep(400);
@@ -216,10 +299,15 @@ ws.addEventListener("open", async () => {
   // ===== 阶段 B 执行：仓库鱼灵 装备->升星->卸下 =====
   const limitArg = process.argv.find((a) => a.startsWith("--limit="));
   const maxStock = limitArg ? Number(limitArg.split("=")[1]) : Infinity;
+  const onlyArg = process.argv.find((a) => a.startsWith("--only="));
+  const onlyIds = onlyArg
+    ? new Set(onlyArg.split("=")[1].split(",").map((v) => Number(v)))
+    : null;
 
   let stockDone = 0;
   for (const c of stockCandidates) {
     if (stockDone >= maxStock) break;
+    if (onlyIds && !onlyIds.has(c.itemId)) continue;
 
     role = (await call("role_getroleinfo", ROLE_PARAMS)).data?.role;
     const emptyEntry = Object.entries(role?.heroes || {}).find(
@@ -246,7 +334,10 @@ ws.addEventListener("open", async () => {
       equipped = true;
       console.log(`  装备 ${c.itemId} -> 武将${holderHeroId}`);
 
-      for (let step = 0; step < MAX_STAR - 1; step++) {
+      // 装备已占用 1 个本体，剩下的才是材料
+      let remaining = c.quantity - 1;
+      for (let step = 0; step < MAX_STAR - c.star; step++) {
+        if (remaining < c.cost) break;
         await sleep(400);
         const r = await call("artifact_upgradestar", { heroId: holderHeroId });
         if (!r.ok) {
@@ -255,9 +346,12 @@ ws.addEventListener("open", async () => {
           break;
         }
         upgraded++;
+        remaining -= c.cost;
         role = (await call("role_getroleinfo", ROLE_PARAMS)).data?.role;
         const cur = role?.heroes?.[holderHeroId]?.artifactId;
-        console.log(`    升星成功 -> 武将${holderHeroId}.artifactId=${cur}`);
+        console.log(
+          `    升星成功 -> 武将${holderHeroId}.artifactId=${cur}（剩余本体${remaining}）`,
+        );
         if (!cur || Number(String(cur).slice(-1)) >= MAX_STAR) break;
       }
     } catch (e) {
