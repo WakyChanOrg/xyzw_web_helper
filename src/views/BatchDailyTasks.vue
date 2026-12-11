@@ -635,7 +635,7 @@
                   @click="batchArtifactUpgrade"
                   :disabled="isRunning || selectedTokens.length === 0"
                 >
-                  鱼灵一键升星
+                  一键鱼灵升星
                 </n-button>
                 <n-button
                   size="small"
