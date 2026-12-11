@@ -1172,9 +1172,17 @@ export class XyzwWebSocketClient {
         const errorDesc =
           errorCodeMap[packet.code] || packet.hint || "未知错误";
 
-        promiseData.reject(
-          new Error(`服务器错误: ${packet.code} - ${errorDesc}`),
-        );
+        /**
+         * 把失败响应体一起挂到 error 上。
+         * 业务拒绝（如 600010「图鉴条件不满足」）时，服务端往往在 body 里带回
+         * 「还差多少 / 有多少」这类字段——之前直接丢掉，调用方只能看到一个错误码，
+         * 想做「先判断数量再发请求」也无从下手。挂上来后调用方按需读取，不影响原有逻辑。
+         */
+        const error = new Error(`服务器错误: ${packet.code} - ${errorDesc}`);
+        error.code = packet.code;
+        error.hint = packet.hint;
+        error.payload = responseBody;
+        promiseData.reject(error);
       }
       return;
     }

@@ -188,6 +188,24 @@ export function createTasksItem(deps) {
     );
   };
 
+  /**
+   * 从失败响应体里挑出「数字型」字段，用来还原服务端说的「差多少 / 有多少」。
+   * `_handlePromiseResponse` 现在会把失败响应体挂在 `error.payload` 上（以前直接丢弃）。
+   * @param {Error} error 捕获到的异常
+   * @returns {string} 形如 `need=3 have=1` 的摘要；无可用字段时返回空串
+   */
+  const payloadHint = (error) => {
+    const p = error?.payload;
+    if (!p || typeof p !== "object" || Array.isArray(p)) return "";
+    const parts = [];
+    for (const [k, v] of Object.entries(p)) {
+      if (typeof v !== "number") continue;
+      parts.push(`${k}=${v}`);
+      if (parts.length >= 6) break;
+    }
+    return parts.join(" ");
+  };
+
   const normalizeRedeemCodes = (codes) => {
     const rawCodes = Array.isArray(codes)
       ? codes
@@ -362,7 +380,7 @@ export function createTasksItem(deps) {
     // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
     const summary = { upgraded: 0, idleAccounts: 0, failedAccounts: 0 };
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+    const runAccount = async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
@@ -525,9 +543,18 @@ export function createTasksItem(deps) {
           }
         }
       }
-    });
+    };
 
-    await Promise.all(taskPromises);
+    /**
+     * 账号之间**串行**：一个账号跑完再跑下一个。
+     * 并发模型曾是「账号并行、账号内靠固定间隔控速」，全局请求速率会随勾选数线性放大，
+     * 服务端按来源限频（400340/200400）就把后面的账号全挡了——这正是「勾多个号只有第一个
+     * 真在跑」的根因。串行之后全局压力恒等于单账号，而单账号本来就能正常出结果。
+     */
+    for (const tokenId of [...selectedTokens.value]) {
+      if (shouldStop.value) break;
+      await runAccount(tokenId);
+    }
     isRunning.value = false;
     currentRunningTokenId.value = null;
     // 提示必须反映真实战果：原来无论成败都弹 success，是「提示成功但账号没执行」的假象来源
@@ -624,7 +651,7 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+    const runAccount = async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
@@ -919,9 +946,18 @@ export function createTasksItem(deps) {
           }
         }
       }
-    });
+    };
 
-    await Promise.all(taskPromises);
+    /**
+     * 账号之间**串行**：一个账号跑完再跑下一个。
+     * 并发模型曾是「账号并行、账号内靠固定间隔控速」，全局请求速率会随勾选数线性放大，
+     * 服务端按来源限频（400340/200400）就把后面的账号全挡了——这正是「勾多个号只有第一个
+     * 真在跑」的根因。串行之后全局压力恒等于单账号，而单账号本来就能正常出结果。
+     */
+    for (const tokenId of [...selectedTokens.value]) {
+      if (shouldStop.value) break;
+      await runAccount(tokenId);
+    }
     isRunning.value = false;
     currentRunningTokenId.value = null;
     message.success("批量鱼灵升星结束");
@@ -943,7 +979,7 @@ export function createTasksItem(deps) {
     // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
     const summary = { upgraded: 0, idleAccounts: 0, failedAccounts: 0 };
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+    const runAccount = async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
@@ -1078,6 +1114,20 @@ export function createTasksItem(deps) {
                   });
                 } else if (stop.kind === "state") {
                   stateSkips++;
+                } else if (materialStreak === 0) {
+                  /**
+                   * 该段第一次因「材料/点数不足」停下时，把服务端回带的数字字段打一次。
+                   * 这是目前唯一能拿到「还差多少 / 有多少」的渠道，也是后续做真正数量预检的
+                   * 依据；只在每段首条出现，不会刷屏。
+                   */
+                  const hint = payloadHint(err);
+                  if (hint) {
+                    addLog({
+                      time: new Date().toLocaleTimeString(),
+                      message: `${tokenName} 服务端返回详情（${segment.name}${bookId}）：${hint}`,
+                      type: "info",
+                    });
+                  }
                 }
                 break;
               }
@@ -1143,9 +1193,18 @@ export function createTasksItem(deps) {
           }
         }
       }
-    });
+    };
 
-    await Promise.all(taskPromises);
+    /**
+     * 账号之间**串行**：一个账号跑完再跑下一个。
+     * 并发模型曾是「账号并行、账号内靠固定间隔控速」，全局请求速率会随勾选数线性放大，
+     * 服务端按来源限频（400340/200400）就把后面的账号全挡了——这正是「勾多个号只有第一个
+     * 真在跑」的根因。串行之后全局压力恒等于单账号，而单账号本来就能正常出结果。
+     */
+    for (const tokenId of [...selectedTokens.value]) {
+      if (shouldStop.value) break;
+      await runAccount(tokenId);
+    }
     isRunning.value = false;
     currentRunningTokenId.value = null;
     if (summary.failedAccounts > 0) {
@@ -1183,7 +1242,7 @@ export function createTasksItem(deps) {
     // 每个账号本次的真实战果，用于结束时给出与执行情况一致的提示
     const summary = { claimed: 0, idleAccounts: 0, failedAccounts: 0 };
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+    const runAccount = async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
@@ -1264,9 +1323,18 @@ export function createTasksItem(deps) {
           }
         }
       }
-    });
+    };
 
-    await Promise.all(taskPromises);
+    /**
+     * 账号之间**串行**：一个账号跑完再跑下一个。
+     * 并发模型曾是「账号并行、账号内靠固定间隔控速」，全局请求速率会随勾选数线性放大，
+     * 服务端按来源限频（400340/200400）就把后面的账号全挡了——这正是「勾多个号只有第一个
+     * 真在跑」的根因。串行之后全局压力恒等于单账号，而单账号本来就能正常出结果。
+     */
+    for (const tokenId of [...selectedTokens.value]) {
+      if (shouldStop.value) break;
+      await runAccount(tokenId);
+    }
     isRunning.value = false;
     currentRunningTokenId.value = null;
     if (summary.failedAccounts > 0) {
