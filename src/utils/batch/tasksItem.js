@@ -866,6 +866,24 @@ export function createTasksItem(deps) {
 
         await ensureConnection(tokenId);
 
+        /**
+         * 诊断计数（**只写日志，不改变任何请求与判定**）。
+         *
+         * 为什么要它：`sendMessageWithPromise` 在服务端成功时 resolve 的是响应体，
+         * 而 `book_upgrade` 成功时响应体是空对象，里面没有 code 字段；失败时则是
+         * reject 一个带「服务器错误: 600010 - …」的 Error。原版代码两种情况都在
+         * `catch { break; }` 里静默处理，日志上一个字都不留——于是「这个号没升星」
+         * 到底是没发请求、被服务端拒绝、还是升了没记录，根本分不出来。
+         *
+         * 这里把每次尝试的结果归到三类：
+         *   - 具体错误码（如 600010 / 400340）：服务端明确拒绝；
+         *   - `已受理`：请求 resolve 了（服务端 code=0），只是客户端判定为「失败」
+         *     （响应体没有 code，见上），实际多半已经升上去了；
+         *   - 未出现在统计里：压根没发出请求（连接/调度问题）。
+         */
+        let sentCount = 0;
+        const resultTally = new Map();
+
         for (const heroId of heroIds) {
           if (shouldStop.value) break;
 
@@ -874,6 +892,7 @@ export function createTasksItem(deps) {
             if (shouldStop.value) break;
 
             try {
+              sentCount += 1;
               const res = await tokenStore.sendMessageWithPromise(
                 tokenId,
                 "book_upgrade",
@@ -897,6 +916,10 @@ export function createTasksItem(deps) {
               }
             } catch (err) {
               // 失败则停止当前英雄的图鉴升星尝试
+              const msg = String(err?.message || "");
+              const codeHit = msg.match(/\b\d{5,6}\b/);
+              const tallyKey = codeHit ? codeHit[0] : "已受理";
+              resultTally.set(tallyKey, (resultTally.get(tallyKey) || 0) + 1);
               break;
             }
             await new Promise((r) => setTimeout(r, delayConfig.action));
@@ -904,10 +927,16 @@ export function createTasksItem(deps) {
         }
 
         tokenStatus.value[tokenId] = "completed";
+        const tallyText = [...resultTally.entries()]
+          .map(([key, count]) => `${key}×${count}`)
+          .join("，");
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 图鉴升星完成 ===`,
-          type: "success",
+          message:
+            sentCount === 0
+              ? `${token.name} === 图鉴升星完成：一次请求都没发出（连接或调度异常，请查上方日志） ===`
+              : `${token.name} === 图鉴升星完成：发出 ${sentCount} 次${tallyText ? `（${tallyText}）` : ""} ===`,
+          type: sentCount === 0 ? "warning" : "success",
         });
       } catch (error) {
         console.error(error);
