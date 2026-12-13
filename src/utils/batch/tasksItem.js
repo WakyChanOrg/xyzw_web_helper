@@ -883,9 +883,26 @@ export function createTasksItem(deps) {
          */
         let sentCount = 0;
         const resultTally = new Map();
+        /** 被服务端受理（实际升星成功）的武将ID，用于反推「可升星状态」的判据 */
+        const acceptedIds = [];
+
+        /**
+         * 限频退避参数（可由 `delayConfig` 覆盖，便于单测把等待压到 1ms）。
+         *
+         * 为什么必须有这一步：真机日志实测两个账号串行、各发 63 次（约 100ms/次），
+         * 先跑的账号 0 次限频，后跑的账号 36 次被 400340 打回。原版遇错直接 `break`，
+         * 被限频的武将一个都不会升——这就是「勾多个账号时后面的号像没执行」。
+         * 现在限频不跳过：退避后重发同一条，超过次数才放弃。
+         */
+        const rateBackoffMs = Number(delayConfig?.rateBackoff) || 1200;
+        const maxRateRetry = Number(delayConfig?.rateMaxRetry) || 3;
+        let rateHitCount = 0;
 
         for (const heroId of heroIds) {
           if (shouldStop.value) break;
+
+          /** 本武将因限频重试的次数（每个武将各算各的，账号级只做统计） */
+          let heroRateRetry = 0;
 
           // 每个英雄尝试最多10次图鉴升星（只要成功就继续，失败则跳过该英雄）
           for (let i = 1; i <= 10; i++) {
@@ -915,10 +932,31 @@ export function createTasksItem(deps) {
                 throw new Error("图鉴升星失败");
               }
             } catch (err) {
-              // 失败则停止当前英雄的图鉴升星尝试
+              /**
+               * 限频（400340/400312/200400）不是业务失败：只是发得太快。
+               * 退避后重发同一个英雄，不能像原版那样直接跳过——被跳过就等于漏升。
+               */
+              if (isRateLimitError(err) && heroRateRetry < maxRateRetry) {
+                heroRateRetry += 1;
+                rateHitCount += 1;
+                const waitMs = rateBackoffMs * heroRateRetry;
+                if (rateHitCount === 1) {
+                  addLog({
+                    time: new Date().toLocaleTimeString(),
+                    message: `${token.name} 触发限频（操作太快），改为退避重试，不再跳过武将`,
+                    type: "warning",
+                  });
+                }
+                if (shouldStop.value) break;
+                await new Promise((r) => setTimeout(r, waitMs));
+                continue;
+              }
+
+              // 其余错误：按原版处理，停止当前英雄的图鉴升星尝试
               const msg = String(err?.message || "");
               const codeHit = msg.match(/\b\d{5,6}\b/);
               const tallyKey = codeHit ? codeHit[0] : "已受理";
+              if (!codeHit) acceptedIds.push(heroId);
               resultTally.set(tallyKey, (resultTally.get(tallyKey) || 0) + 1);
               break;
             }
@@ -928,14 +966,23 @@ export function createTasksItem(deps) {
 
         tokenStatus.value[tokenId] = "completed";
         const tallyText = [...resultTally.entries()]
-          .map(([key, count]) => `${key}×${count}`)
+          .map(([key, count]) => {
+            // 把「已受理」的武将ID列出来，便于对照游戏确认这些条目为什么能升
+            if (key !== "已受理" || acceptedIds.length === 0) {
+              return `${key}×${count}`;
+            }
+            const shown = acceptedIds.slice(0, 12).join(",");
+            const more =
+              acceptedIds.length > 12 ? `…共${acceptedIds.length}个` : "";
+            return `${key}×${count}（英雄${shown}${more}）`;
+          })
           .join("，");
         addLog({
           time: new Date().toLocaleTimeString(),
           message:
             sentCount === 0
               ? `${token.name} === 图鉴升星完成：一次请求都没发出（连接或调度异常，请查上方日志） ===`
-              : `${token.name} === 图鉴升星完成：发出 ${sentCount} 次${tallyText ? `（${tallyText}）` : ""} ===`,
+              : `${token.name} === 图鉴升星完成：发出 ${sentCount} 次${rateHitCount > 0 ? `，限频退避 ${rateHitCount} 次` : ""}${tallyText ? `（${tallyText}）` : ""} ===`,
           type: sentCount === 0 ? "warning" : "success",
         });
       } catch (error) {
@@ -952,9 +999,26 @@ export function createTasksItem(deps) {
       }
     };
 
-    // 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）
+    /**
+     * 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）。
+     *
+     * 账号之间加一段冷却：上一个账号刚连发几十个请求，紧接着跑下一个会被**同一来源
+     * IP** 的累计限流打回（真机实测第二个账号 63 条里 36 条是 400340）。
+     * 冷却时长可由 `delayConfig.accountCooldown` 覆盖，便于单测置 0。
+     */
+    const accountCooldownMs = Number.isFinite(
+      Number(delayConfig?.accountCooldown),
+    )
+      ? Number(delayConfig.accountCooldown)
+      : 2000;
+    let isFirstAccount = true;
     for (const tokenId of [...selectedTokens.value]) {
       if (shouldStop.value) break;
+      if (!isFirstAccount && accountCooldownMs > 0) {
+        await new Promise((r) => setTimeout(r, accountCooldownMs));
+        if (shouldStop.value) break;
+      }
+      isFirstAccount = false;
       await runAccount(tokenId);
     }
     isRunning.value = false;

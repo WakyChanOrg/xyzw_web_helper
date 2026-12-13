@@ -1,11 +1,11 @@
 /**
- * 验证「一键图鉴升星」的诊断计数：把每个账号的请求结果归类到
- *   - 具体错误码（服务端拒绝，如 600010）
- *   - `已受理`（请求 resolve 了，但客户端原判定认为失败）
- *   - 一次都没发出（连接/调度异常）
+ * 验证「一键图鉴升星」的诊断计数与限频退避：
+ *   - 每个账号的请求结果按 错误码 / 已受理 / 未发出 归类到完成行；
+ *   - 400340 限频不再直接跳过武将，而是退避重试同一条；
+ *   - 账号之间按 accountCooldown 冷却。
  *
- * 同样用 with(scope) + new Function 直接执行 tasksItem.js 里的真实函数源码，
- * 不启动 Vue、不连服务器。
+ * 做法：用 with(scope) + new Function 直接执行 tasksItem.js 里的**真实源码**，
+ * 连同 `RATE_LIMIT_CODES` / `isRateLimitError` 一起注入，不把被测逻辑 mock 掉。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -16,19 +16,41 @@ const SRC = readFileSync(
   "utf8",
 ).replace(/\r\n/g, "\n");
 
+const LINES = SRC.split("\n");
+
+/** 取出 `const name = async () => {...};` 这类函数源码 */
 function extractFnSource(name) {
-  const lines = SRC.split("\n");
-  const start = lines.findIndex((l) => l.includes(`const ${name} = async`));
+  const start = LINES.findIndex((l) => l.includes(`const ${name} = async`));
   assert.ok(start >= 0, `未找到函数 ${name}`);
-  let end = -1;
-  for (let i = start + 1; i < lines.length; i++) {
-    if (/^  \};?\s*$/.test(lines[i])) {
-      end = i;
-      break;
+  for (let i = start + 1; i < LINES.length; i++) {
+    if (/^  \};?\s*$/.test(LINES[i])) {
+      return LINES.slice(start, i + 1).join("\n");
     }
   }
-  assert.ok(end > start, `未找到 ${name} 结尾`);
-  return lines.slice(start, end + 1).join("\n");
+  throw new Error(`未找到 ${name} 结尾`);
+}
+
+/** 取出 `const name = ...;`（支持箭头函数体带花括号） */
+function extractConst(name) {
+  const start = LINES.findIndex((l) => l.includes(`const ${name} =`));
+  assert.ok(start >= 0, `未找到常量 ${name}`);
+  let depth = 0;
+  let opened = false;
+  for (let i = start; i < LINES.length; i++) {
+    for (const ch of LINES[i]) {
+      if (ch === "{") {
+        depth += 1;
+        opened = true;
+      } else if (ch === "}") {
+        depth -= 1;
+      }
+    }
+    if (opened && depth === 0) return LINES.slice(start, i + 1).join("\n");
+    if (!opened && LINES[i].trim().endsWith(";")) {
+      return LINES.slice(start, i + 1).join("\n");
+    }
+  }
+  throw new Error(`未找到 ${name} 结尾`);
 }
 
 const REAL_GLOBALS = {
@@ -51,30 +73,9 @@ const REAL_GLOBALS = {
   RegExp,
 };
 
-function runBookUpgrade({ send, heroIds = [101, 102, 103] }) {
-  const logs = [];
-  const defaults = {
-    selectedTokens: { value: ["tokA"] },
-    isRunning: { value: false },
-    shouldStop: { value: false },
-    tokenStatus: { value: {} },
-    currentRunningTokenId: { value: null },
-    tokens: { value: [{ id: "tokA", name: "账号A" }] },
-    heroIds,
-    delayConfig: { action: 1 },
-    addLog: (entry) => logs.push(entry),
-    message: { success: () => {}, error: () => {}, warning: () => {} },
-    ensureConnection: async () => {},
-    releaseConnectionSlot: () => {},
-    tokenStore: {
-      sendMessageWithPromise: send,
-      closeWebSocketConnection: () => {},
-      getWebSocketStatus: () => "connected",
-    },
-    getResponseRole: (res) => res?.role,
-  };
-
-  const proxy = new Proxy(defaults, {
+/** 用真实源码 + 假依赖构造可执行的 batchBookUpgrade */
+function buildBookUpgrade(deps) {
+  const proxy = new Proxy(deps, {
     has: () => true,
     get(target, key) {
       if (typeof key === "symbol") return undefined;
@@ -84,90 +85,147 @@ function runBookUpgrade({ send, heroIds = [101, 102, 103] }) {
     },
   });
 
-  const code = `with (__scope) {\n${extractFnSource("batchBookUpgrade")};\nreturn batchBookUpgrade;\n}`;
-  const fn = new Function("__scope", code)(proxy);
-  return fn().then(() => logs);
+  const code = [
+    "with (__scope) {",
+    extractConst("RATE_LIMIT_CODES"),
+    extractConst("isRateLimitError"),
+    extractFnSource("batchBookUpgrade"),
+    ";",
+    "return batchBookUpgrade;",
+    "}",
+  ].join("\n");
+
+  return new Function("__scope", code)(proxy);
 }
 
-const doneLine = (logs) => logs.find((l) => l.message.includes("图鉴升星完成"));
+function makeCase({
+  send,
+  heroIds = [101, 102, 103],
+  accounts = ["tokA"],
+  delayConfig = {},
+  ensureConnection = async () => {},
+}) {
+  const logs = [];
+  const deps = {
+    selectedTokens: { value: [...accounts] },
+    isRunning: { value: false },
+    shouldStop: { value: false },
+    tokenStatus: { value: {} },
+    currentRunningTokenId: { value: null },
+    tokens: { value: accounts.map((id) => ({ id, name: `账号${id}` })) },
+    heroIds,
+    // 退避压到 1ms、账号冷却置 0，避免单测跑几十秒
+    delayConfig: {
+      action: 1,
+      rateBackoff: 1,
+      accountCooldown: 0,
+      ...delayConfig,
+    },
+    addLog: (entry) => logs.push(entry),
+    message: { success: () => {}, error: () => {}, warning: () => {} },
+    ensureConnection,
+    releaseConnectionSlot: () => {},
+    tokenStore: {
+      sendMessageWithPromise: send,
+      closeWebSocketConnection: () => {},
+      getWebSocketStatus: () => "connected",
+    },
+    getResponseRole: (res) => res?.role,
+  };
+  return { deps, logs, fn: buildBookUpgrade(deps) };
+}
 
-test("全部被服务端以 600010 拒绝时，统计里能看到 600010×N", async () => {
-  const logs = await runBookUpgrade({
+const doneLines = (logs) =>
+  logs.filter((l) => l.message.includes("图鉴升星完成"));
+
+test("全部被 600010 拒绝时，统计里能看到 600010×N", async () => {
+  const { fn, logs } = makeCase({
     send: async () => {
       throw new Error("服务器错误: 600010 - 图鉴条件不满足（材料/点数不足）");
     },
   });
-  const line = doneLine(logs);
-  assert.ok(line, "应有完成行");
+  await fn();
+  const line = doneLines(logs)[0];
   assert.match(line.message, /发出 3 次/);
   assert.match(line.message, /600010×3/);
 });
 
-test("请求都 resolve 但响应体没有 code 时，归类为「已受理」", async () => {
-  const logs = await runBookUpgrade({
-    // 服务端成功时 resolve 的就是响应体，book_upgrade 这里是空对象
-    send: async () => ({}),
-  });
-  const line = doneLine(logs);
+test("请求都 resolve 但响应体没有 code 时，归类为「已受理」并列出武将ID", async () => {
+  const { fn, logs } = makeCase({ send: async () => ({}) });
+  await fn();
+  const line = doneLines(logs)[0];
   assert.match(line.message, /已受理×3/);
+  assert.match(line.message, /英雄101,102,103/);
 });
 
-test("限频码 400340 也能被单独统计", async () => {
-  const logs = await runBookUpgrade({
+test("400340 限频不再直接跳过：每个武将重试后才放弃", async () => {
+  const { fn, logs } = makeCase({
     send: async () => {
       throw new Error("服务器错误: 400340 - 操作太快");
     },
   });
-  assert.match(doneLine(logs).message, /400340×3/);
+  await fn();
+  const line = doneLines(logs)[0];
+  // 3 个武将各重试 3 次后放弃 → 每个武将共 4 次请求
+  assert.match(line.message, /发出 12 次/);
+  assert.match(line.message, /限频退避 9 次/);
+  assert.match(line.message, /400340×3/);
+});
+
+test("限频一次后重试成功，该武将会被记为已受理而不是漏升", async () => {
+  let calls = 0;
+  const { fn, logs } = makeCase({
+    heroIds: [101],
+    send: async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("服务器错误: 400340 - 操作太快");
+      return {}; // 第二次放行
+    },
+  });
+  await fn();
+  const line = doneLines(logs)[0];
+  assert.equal(calls, 2, "应重试一次");
+  assert.match(line.message, /已受理×1/);
+  assert.match(line.message, /限频退避 1 次/);
+});
+
+test("账号之间按 accountCooldown 冷却后再跑下一个号", async () => {
+  const startedAt = [];
+  const { fn, logs } = makeCase({
+    accounts: ["tokA", "tokB"],
+    heroIds: [101],
+    delayConfig: { accountCooldown: 80 },
+    send: async () => {
+      startedAt.push(Date.now());
+      return {};
+    },
+  });
+  await fn();
+  assert.equal(doneLines(logs).length, 2, "两个账号都应跑完");
+  assert.ok(startedAt.length >= 2, "两个账号都应发出请求");
+  const gap = startedAt[startedAt.length - 1] - startedAt[0];
+  assert.ok(gap >= 70, `第二个账号应等冷却后再请求，实际间隔 ${gap}ms`);
 });
 
 test("一次请求都没发出时给出明确警告，而不是假装完成", async () => {
-  const logs = await runBookUpgrade({ send: async () => ({}), heroIds: [] });
-  const line = doneLine(logs);
+  const { fn, logs } = makeCase({ send: async () => ({}), heroIds: [] });
+  await fn();
+  const line = doneLines(logs)[0];
   assert.match(line.message, /一次请求都没发出/);
   assert.equal(line.type, "warning");
 });
 
 test("ensureConnection 抛错时记录「图鉴升星失败」", async () => {
-  const logs = [];
-  const src = extractFnSource("batchBookUpgrade");
-  const defaults = {
-    selectedTokens: { value: ["tokA"] },
-    isRunning: { value: false },
-    shouldStop: { value: false },
-    tokenStatus: { value: {} },
-    currentRunningTokenId: { value: null },
-    tokens: { value: [{ id: "tokA", name: "账号A" }] },
+  const { fn, logs, deps } = makeCase({
+    send: async () => ({}),
     heroIds: [101],
-    delayConfig: { action: 1 },
-    addLog: (e) => logs.push(e),
-    message: { success: () => {} },
     ensureConnection: async () => {
       throw new Error("连接失败 (重试后仍超时)");
     },
-    releaseConnectionSlot: () => {},
-    tokenStore: {
-      sendMessageWithPromise: async () => ({}),
-      closeWebSocketConnection: () => {},
-    },
-  };
-  const proxy = new Proxy(defaults, {
-    has: () => true,
-    get(t, k) {
-      if (typeof k === "symbol") return undefined;
-      if (k in t) return t[k];
-      if (k in REAL_GLOBALS) return REAL_GLOBALS[k];
-      return () => {};
-    },
   });
-  const fn = new Function(
-    "__scope",
-    `with (__scope) {\n${src};\nreturn batchBookUpgrade;\n}`,
-  )(proxy);
   await fn();
-
   const errLine = logs.find((l) => l.message.includes("图鉴升星失败"));
   assert.ok(errLine, "应有一行失败日志");
   assert.equal(errLine.type, "error");
-  assert.equal(defaults.tokenStatus.value.tokA, "failed");
+  assert.equal(deps.tokenStatus.value.tokA, "failed");
 });
