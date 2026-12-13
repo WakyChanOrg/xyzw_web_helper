@@ -1,7 +1,7 @@
 /**
- * 验证「一键图鉴升星」的诊断计数与限频退避：
+ * 验证「一键图鉴升星」的诊断计数与限频处理：
  *   - 每个账号的请求结果按 错误码 / 已受理 / 未发出 归类到完成行；
- *   - 400340 限频不再直接跳过武将，而是退避重试同一条；
+ *   - 触发 400340 限频时不再重试：打提示日志、收尾本账号、切到下一个账号；
  *   - 账号之间按 accountCooldown 冷却。
  *
  * 做法：用 with(scope) + new Function 直接执行 tasksItem.js 里的**真实源码**，
@@ -114,13 +114,8 @@ function makeCase({
     currentRunningTokenId: { value: null },
     tokens: { value: accounts.map((id) => ({ id, name: `账号${id}` })) },
     heroIds,
-    // 退避压到 1ms、账号冷却置 0，避免单测跑几十秒
-    delayConfig: {
-      action: 1,
-      rateBackoff: 1,
-      accountCooldown: 0,
-      ...delayConfig,
-    },
+    // 延时压到 1ms、账号冷却置 0，避免单测跑几十秒
+    delayConfig: { action: 1, accountCooldown: 0, ...delayConfig },
     addLog: (entry) => logs.push(entry),
     message: { success: () => {}, error: () => {}, warning: () => {} },
     ensureConnection,
@@ -158,35 +153,42 @@ test("请求都 resolve 但响应体没有 code 时，归类为「已受理」�
   assert.match(line.message, /英雄101,102,103/);
 });
 
-test("400340 限频不再直接跳过：每个武将重试后才放弃", async () => {
+test("触发限频立即收尾本账号，并切换到下一个账号继续", async () => {
+  const callsByAccount = new Map();
   const { fn, logs } = makeCase({
-    send: async () => {
-      throw new Error("服务器错误: 400340 - 操作太快");
+    accounts: ["tokA", "tokB"],
+    heroIds: [101, 102, 103],
+    delayConfig: { accountCooldown: 0 },
+    send: async (tokenId) => {
+      callsByAccount.set(tokenId, (callsByAccount.get(tokenId) || 0) + 1);
+      if (tokenId === "tokA") {
+        throw new Error("服务器错误: 400340 - 操作太快");
+      }
+      return {};
     },
   });
   await fn();
-  const line = doneLines(logs)[0];
-  // 3 个武将各重试 3 次后放弃 → 每个武将共 4 次请求
-  assert.match(line.message, /发出 12 次/);
-  assert.match(line.message, /限频退避 9 次/);
-  assert.match(line.message, /400340×3/);
-});
 
-test("限频一次后重试成功，该武将会被记为已受理而不是漏升", async () => {
-  let calls = 0;
-  const { fn, logs } = makeCase({
-    heroIds: [101],
-    send: async () => {
-      calls += 1;
-      if (calls === 1) throw new Error("服务器错误: 400340 - 操作太快");
-      return {}; // 第二次放行
-    },
-  });
-  await fn();
-  const line = doneLines(logs)[0];
-  assert.equal(calls, 2, "应重试一次");
-  assert.match(line.message, /已受理×1/);
-  assert.match(line.message, /限频退避 1 次/);
+  // 本账号第一次就限频 → 不再重试、也不继续后面的武将
+  assert.equal(callsByAccount.get("tokA"), 1, "限频后本账号不应继续发请求");
+
+  const warn = logs.find((l) => l.message.includes("触发限频（操作太快）"));
+  assert.ok(warn, "应有触发限频的提示日志");
+  assert.equal(warn.type, "warning");
+
+  const aDone = logs.find(
+    (l) => l.message.includes("账号tokA") && l.message.includes("提前结束"),
+  );
+  assert.ok(aDone, "本账号应给出「因限频提前结束」的完成行");
+  assert.match(aDone.message, /剩余武将未处理/);
+  assert.equal(aDone.type, "warning");
+
+  // 下一个账号照常跑完
+  const bDone = logs.find(
+    (l) => l.message.includes("账号tokB") && l.message.includes("图鉴升星完成"),
+  );
+  assert.ok(bDone, "下一个账号应正常跑完");
+  assert.equal(callsByAccount.get("tokB"), 3, "下一个账号应处理完所有武将");
 });
 
 test("账号之间按 accountCooldown 冷却后再跑下一个号", async () => {
