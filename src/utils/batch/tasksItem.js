@@ -852,10 +852,12 @@ export function createTasksItem(deps) {
      * 而单账号本来就是能正常出结果的。账号内部的节奏、判定、提示一律保持原样。
      */
     const runAccount = async (tokenId) => {
-      if (shouldStop.value) return;
+      if (shouldStop.value) return false;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      /** 本账号是否因限频提前中止（由外层决定要不要在末尾补跑） */
+      let rateAborted = false;
 
       try {
         addLog({
@@ -893,8 +895,8 @@ export function createTasksItem(deps) {
          * 后跑的账号会被同一来源 IP 的累计限流打回（400340）。原版遇错就静默 `break`
          * 跳过该武将，等于永久漏升；现在一旦触发限频就明确告知并结束本账号，
          * 把时间让给下一个账号，避免在同一段限流窗口里反复摩擦。
+         * 被中止的账号由外层在全部账号跑完后**补跑一轮**（见 `deferredTokens`）。
          */
-        let rateAborted = false;
 
         for (const heroId of heroIds) {
           if (shouldStop.value || rateAborted) break;
@@ -982,6 +984,9 @@ export function createTasksItem(deps) {
         tokenStore.closeWebSocketConnection(tokenId);
         releaseConnectionSlot();
       }
+
+      // 交给外层：true 表示因限频中止，需要在全部账号跑完后补跑
+      return rateAborted;
     };
 
     /**
@@ -998,6 +1003,8 @@ export function createTasksItem(deps) {
       ? Number(delayConfig.accountCooldown)
       : 5000;
     let isFirstAccount = true;
+    /** 因限频被中止的账号，全部账号跑完后补跑一轮 */
+    const deferredTokens = [];
     for (const tokenId of [...selectedTokens.value]) {
       if (shouldStop.value) break;
       if (!isFirstAccount && accountCooldownMs > 0) {
@@ -1005,7 +1012,38 @@ export function createTasksItem(deps) {
         if (shouldStop.value) break;
       }
       isFirstAccount = false;
-      await runAccount(tokenId);
+      if (await runAccount(tokenId)) deferredTokens.push(tokenId);
+    }
+
+    /**
+     * 补跑：限频被中止的账号在第一轮往往只跑到一半，等所有账号都跑完后
+     * 限流窗口已经滑出，此时再补一轮基本能跑完（已升过的会返回 600010，无害）。
+     */
+    if (deferredTokens.length > 0 && !shouldStop.value) {
+      const names = deferredTokens
+        .map((id) => tokens.value.find((t) => t.id === id)?.name || id)
+        .join("、");
+      addLog({
+        time: new Date().toLocaleTimeString(),
+        message: `以下账号因限频中止，将在最后补跑：${names}`,
+        type: "info",
+      });
+
+      for (const tokenId of deferredTokens) {
+        if (shouldStop.value) break;
+        if (accountCooldownMs > 0) {
+          await new Promise((r) => setTimeout(r, accountCooldownMs));
+          if (shouldStop.value) break;
+        }
+        const abortedAgain = await runAccount(tokenId);
+        if (abortedAgain) {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokens.value.find((t) => t.id === tokenId)?.name || tokenId} 补跑仍被限频，本轮放弃，可稍后单独再跑`,
+            type: "warning",
+          });
+        }
+      }
     }
     isRunning.value = false;
     currentRunningTokenId.value = null;

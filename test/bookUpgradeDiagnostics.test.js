@@ -153,7 +153,49 @@ test("请求都 resolve 但响应体没有 code 时，归类为「已受理」�
   assert.match(line.message, /英雄101,102,103/);
 });
 
-test("触发限频立即收尾本账号，并切换到下一个账号继续", async () => {
+test("限频中止本账号后切下一号，跑完再补跑该账号", async () => {
+  const callsByAccount = new Map();
+  const beginOrder = [];
+  const { fn, logs } = makeCase({
+    accounts: ["tokA", "tokB"],
+    heroIds: [101, 102, 103],
+    delayConfig: { accountCooldown: 0 },
+    send: async (tokenId) => {
+      callsByAccount.set(tokenId, (callsByAccount.get(tokenId) || 0) + 1);
+      // tokA 第一次请求就被限频，之后放行
+      if (tokenId === "tokA" && callsByAccount.get("tokA") === 1) {
+        throw new Error("服务器错误: 400340 - 操作太快");
+      }
+      return {};
+    },
+  });
+  await fn();
+
+  const begins = logs.filter((l) => l.message.includes("=== 开始图鉴升星"));
+  beginOrder.push(...begins.map((l) => l.message));
+  assert.equal(begins.length, 3, "tokA 应跑两次（首轮中止 + 补跑），tokB 一次");
+  assert.match(beginOrder[0], /账号tokA/);
+  assert.match(beginOrder[1], /账号tokB/);
+  assert.match(beginOrder[2], /账号tokA/, "被限频的账号应排到最后补跑");
+
+  const warn = logs.find((l) => l.message.includes("触发限频（操作太快）"));
+  assert.ok(warn, "应有触发限频的提示日志");
+  assert.equal(warn.type, "warning");
+
+  const aDone = logs.find(
+    (l) => l.message.includes("账号tokA") && l.message.includes("提前结束"),
+  );
+  assert.ok(aDone, "首轮应有「因限频提前结束」的完成行");
+
+  const deferredHint = logs.find((l) => l.message.includes("将在最后补跑"));
+  assert.ok(deferredHint, "应提示哪些账号会补跑");
+
+  // 首轮 1 次 + 补跑 3 次
+  assert.equal(callsByAccount.get("tokA"), 4, "补跑应把剩余武将处理完");
+  assert.equal(callsByAccount.get("tokB"), 3, "中间账号应正常处理完");
+});
+
+test("补跑仍被限频时明确放弃，不再无限重来", async () => {
   const callsByAccount = new Map();
   const { fn, logs } = makeCase({
     accounts: ["tokA", "tokB"],
@@ -169,26 +211,10 @@ test("触发限频立即收尾本账号，并切换到下一个账号继续", as
   });
   await fn();
 
-  // 本账号第一次就限频 → 不再重试、也不继续后面的武将
-  assert.equal(callsByAccount.get("tokA"), 1, "限频后本账号不应继续发请求");
-
-  const warn = logs.find((l) => l.message.includes("触发限频（操作太快）"));
-  assert.ok(warn, "应有触发限频的提示日志");
-  assert.equal(warn.type, "warning");
-
-  const aDone = logs.find(
-    (l) => l.message.includes("账号tokA") && l.message.includes("提前结束"),
-  );
-  assert.ok(aDone, "本账号应给出「因限频提前结束」的完成行");
-  assert.match(aDone.message, /剩余武将未处理/);
-  assert.equal(aDone.type, "warning");
-
-  // 下一个账号照常跑完
-  const bDone = logs.find(
-    (l) => l.message.includes("账号tokB") && l.message.includes("图鉴升星完成"),
-  );
-  assert.ok(bDone, "下一个账号应正常跑完");
-  assert.equal(callsByAccount.get("tokB"), 3, "下一个账号应处理完所有武将");
+  assert.equal(callsByAccount.get("tokA"), 2, "只补跑一次，不在循环里反复重来");
+  const giveUp = logs.find((l) => l.message.includes("补跑仍被限频"));
+  assert.ok(giveUp, "应提示补跑仍被限频并放弃");
+  assert.equal(giveUp.type, "warning");
 });
 
 test("账号之间按 accountCooldown 冷却后再跑下一个号", async () => {
