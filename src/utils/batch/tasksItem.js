@@ -990,18 +990,20 @@ export function createTasksItem(deps) {
     };
 
     /**
-     * 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）。
+     * 串行执行：一个账号跑完再跑下一个。
      *
-     * 账号之间加一段冷却：上一个账号刚连发几十个请求，紧接着跑下一个会被**同一来源
-     * IP** 的累计限流打回（真机实测第二个账号 63 条里 36 条是 400340；把冷却设为 2s
-     * 后仍会在开跑 2 秒内被限，说明服务端限流窗口比 2 秒长，因此默认取 5 秒）。
-     * 冷却时长可由 `delayConfig.accountCooldown` 覆盖，便于单测置 0。
+     * 账号之间加一段**较长的冷却**：真机日志实测，限频是被标记在**具体账号**上的
+     * （同一服里后跑的另一个号完全正常），而不是 IP 级；被标记的号在 5 秒内仍处于冷却，
+     * 且历史上有的号要几分钟才恢复。所以切换间隔取 30 秒：
+     *   - 换号时给被标记的号留出恢复时间，避免下一个号也白白撞上；
+     *   - 补跑同样复用这段间隔（见下方 `deferredTokens`）。
+     * 想调快/调慢改这里即可，或用 `delayConfig.accountCooldown` 覆盖（单测置 0）。
      */
     const accountCooldownMs = Number.isFinite(
       Number(delayConfig?.accountCooldown),
     )
       ? Number(delayConfig.accountCooldown)
-      : 5000;
+      : 30000;
     let isFirstAccount = true;
     /** 因限频被中止的账号，全部账号跑完后补跑一轮 */
     const deferredTokens = [];

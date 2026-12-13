@@ -76,7 +76,8 @@ function buildFn(name, overrides = {}) {
       ],
     },
     heroIds: [101, 102],
-    delayConfig: { action: 1 },
+    // action/accountCooldown 压到 1ms/0，避免单测因 30s 账号冷却跑很久
+    delayConfig: { action: 1, accountCooldown: 0 },
     logs: [],
     addLog: (entry) => defaults.logs.push(entry),
     message: { success: () => {}, error: () => {}, warning: () => {} },
