@@ -361,11 +361,18 @@ export function createTasksItem(deps) {
      * 于是出现「提示成功、但部分账号实际没跑」。串行之后全局压力恒等于单账号，
      * 而单账号本来就是能正常出结果的。账号内部的节奏、判定、提示一律保持原样。
      */
+    /** 本次按钮执行的汇总：升星成功的英雄数（去重）与升星总次数 */
+    let totalUpgradedHeroes = 0;
+    let totalStarUpCount = 0;
+
     const runAccount = async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      /** 本账号：至少成功升过 1 星的英雄数，以及升星成功总次数 */
+      let upgradedHeroCount = 0;
+      let starUpCount = 0;
 
       try {
         addLog({
@@ -395,6 +402,9 @@ export function createTasksItem(deps) {
                 (res.code === 0 || res.success === true || res.result === 0);
 
               if (ok) {
+                starUpCount++;
+                // 第 1 次就成功，说明该英雄本次确实升了星；后续次数只累计次数
+                if (i === 1) upgradedHeroCount++;
                 addLog({
                   time: new Date().toLocaleTimeString(),
                   message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
@@ -413,11 +423,13 @@ export function createTasksItem(deps) {
           }
         }
 
+        totalUpgradedHeroes += upgradedHeroCount;
+        totalStarUpCount += starUpCount;
         tokenStatus.value[tokenId] = "completed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 英雄升星完成 ===`,
-          type: "success",
+          message: `${token.name} === 英雄升星完成：成功升星 ${upgradedHeroCount} 个英雄（共 ${starUpCount} 次） ===`,
+          type: upgradedHeroCount > 0 ? "success" : "warning",
         });
       } catch (error) {
         console.error(error);
@@ -440,7 +452,9 @@ export function createTasksItem(deps) {
     }
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量英雄升星结束");
+    message.success(
+      `批量英雄升星结束：成功升星 ${totalUpgradedHeroes} 个英雄（共 ${totalStarUpCount} 次）`,
+    );
   };
 
   /**

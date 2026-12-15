@@ -247,7 +247,6 @@ export function createTasksStore(deps) {
     goodsName,
     times = 1,
     emptyHint = "盐锭不足或未加入军团",
-    logRaw = false,
   }) => {
     const id = Number(goodsId);
 
@@ -308,14 +307,6 @@ export function createTasksStore(deps) {
 
           await sleep(delayConfig.action);
 
-          if (logRaw && result) {
-            addLog({
-              time: new Date().toLocaleTimeString(),
-              message: `${token.name} 服务端返回: ${JSON.stringify(result).slice(0, 300)}`,
-              type: "info",
-            });
-          }
-
           if (result && result.error) {
             if (result.error.includes("俱乐部商品购买数量超出上限")) {
               addLog({
@@ -350,7 +341,7 @@ export function createTasksStore(deps) {
         } else if (boughtCount > 0) {
           addLog({
             time: new Date().toLocaleTimeString(),
-            message: `${token.name} 购买成功${boughtCount > 1 ? ` ${boughtCount} 次` : ""}，获得${goodsName}`,
+            message: `${token.name} 购买成功`,
             type: "success",
           });
           tokenStatus.value[tokenId] = "completed";
@@ -391,7 +382,6 @@ export function createTasksStore(deps) {
       goodsName: LEGION_STORE_PURCHASE_TARGET.name,
       times: LEGION_STORE_PURCHASE_TARGET.times,
       emptyHint: "盐锭不足或未加入军团",
-      logRaw: true,
     });
 
   /**
