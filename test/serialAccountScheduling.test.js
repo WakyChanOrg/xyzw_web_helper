@@ -89,6 +89,8 @@ function buildFn(name, overrides = {}) {
       getWebSocketStatus: () => "connected",
     },
     getResponseRole: (res) => res?.role,
+    isCmdSuccess: (res) =>
+      !(res && typeof res.code === "number" && res.code !== 0),
   };
   const scope = { ...defaults, ...overrides };
 
@@ -228,4 +230,39 @@ test("只勾 1 个账号时行为与原版一致（正常跑完）", async () =>
   assert.ok(rec.events.length > 0, "应发出升星请求");
   assert.equal(scope.isRunning.value, false, "结束后 isRunning 应复位");
   assert.equal(scope.tokenStatus.value.tokA, "completed", "账号应标记完成");
+});
+
+test("batchHeroUpgrade: 成功响应体不含 code 时也能正确统计升星英雄数", async () => {
+  const succeeded = new Set();
+  const messages = [];
+  const { fn, scope } = buildFn("batchHeroUpgrade", {
+    selectedTokens: { value: ["tokA"] },
+    tokenStore: {
+      async sendMessageWithPromise(tokenId, cmd, params) {
+        const key = `${tokenId}:${params.heroId}`;
+        if (!succeeded.has(key)) {
+          succeeded.add(key);
+          // 真实实现成功时 resolve 的是响应体，不含信封 code
+          return { role: {} };
+        }
+        throw new Error("材料不足");
+      },
+      closeWebSocketConnection: () => {},
+      getWebSocketStatus: () => "connected",
+    },
+    message: {
+      success: (m) => messages.push(m),
+      error: () => {},
+      warning: () => {},
+    },
+  });
+
+  await fn();
+
+  const summary = "成功升星 2 个英雄（共 2 次）";
+  assert.ok(
+    scope.logs.some((l) => l.message.includes(summary)),
+    "账号完成日志应显示升星英雄数",
+  );
+  assert.ok(messages[0]?.includes(summary), "最终提示应显示升星英雄数");
 });

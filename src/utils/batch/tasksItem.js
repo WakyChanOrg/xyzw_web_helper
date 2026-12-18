@@ -397,9 +397,7 @@ export function createTasksItem(deps) {
                 { heroId },
                 5000,
               );
-              const ok =
-                res &&
-                (res.code === 0 || res.success === true || res.result === 0);
+              const ok = isCmdSuccess(res);
 
               if (ok) {
                 starUpCount++;
@@ -927,9 +925,7 @@ export function createTasksItem(deps) {
                 { heroId },
                 5000,
               );
-              const ok =
-                res &&
-                (res.code === 0 || res.success === true || res.result === 0);
+              const ok = isCmdSuccess(res);
 
               if (ok) {
                 addLog({
@@ -1112,9 +1108,7 @@ export function createTasksItem(deps) {
               {},
               5000,
             );
-            const ok =
-              res &&
-              (res.code === 0 || res.success === true || res.result === 0);
+            const ok = isCmdSuccess(res);
 
             if (ok) {
               addLog({
