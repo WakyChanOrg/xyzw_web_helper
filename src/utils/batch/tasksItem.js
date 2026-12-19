@@ -341,9 +341,20 @@ export function createTasksItem(deps) {
 
   /**
    * 批量英雄升星
+   *
+   * 曾经的问题：
+   * 1. 判定：`sendMessageWithPromise` 成功时 resolve 的是响应体（没有信封 code），
+   *    旧代码按 `res.code === 0` 判断，把所有成功都当失败 → 每个英雄只试一次、计数为 0。
+   * 2. 限频：旧代码失败即 `break` 且跳过循环末尾的 sleep，60 多个武将会零间隔连发；
+   *    多账号串行时后跑的账号容易撞 400340「操作太快」，所有请求被拒 → 看起来没执行且计数 0。
+   *    现在统一走 `sendStarCmdWithRetry`（全局串行闸门 + 限频自适应重试），
+   *    重试后仍限频则中止本账号、末尾补跑，并在账号之间保留冷却时间。
+   * 3. 计数：只有 resolve 成功才写入 Set（同一英雄升多级只计 1 个英雄），
+   *    升星次数逐次累计，不再依赖「第 1 次就成功」这个假设。
    */
   const batchHeroUpgrade = async () => {
     if (selectedTokens.value.length === 0) return;
+    if (isRunning.value) return;
 
     isRunning.value = true;
     shouldStop.value = false;
@@ -352,27 +363,31 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
+    /** 跨轮次记录每个账号的成功英雄集合与总次数（补跑时继续累加，不重复计英雄） */
+    const accountProgress = new Map();
+    const getProgress = (tokenId) => {
+      let progress = accountProgress.get(tokenId);
+      if (!progress) {
+        progress = { heroIds: new Set(), starUps: 0 };
+        accountProgress.set(tokenId, progress);
+      }
+      return progress;
+    };
+
     /**
      * 单账号执行体。
-     *
-     * 与原版唯一差别：账号之间改为**串行**调度（见函数末尾的 for 循环）。
-     * 原版是 `map` + `Promise.all` 并发，全局请求速率随勾选账号数线性放大，
-     * 服务端按来源限频（400340/400312/200400「操作太快」），后面的账号一上来就被挡，
-     * 于是出现「提示成功、但部分账号实际没跑」。串行之后全局压力恒等于单账号，
-     * 而单账号本来就是能正常出结果的。账号内部的节奏、判定、提示一律保持原样。
+     * @returns {Promise<boolean>} 因限频被中止时返回 true（需要末尾补跑）
      */
-    /** 本次按钮执行的汇总：升星成功的英雄数（去重）与升星总次数 */
-    let totalUpgradedHeroes = 0;
-    let totalStarUpCount = 0;
-
     const runAccount = async (tokenId) => {
-      if (shouldStop.value) return;
+      if (shouldStop.value) return false;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
-      /** 本账号：至少成功升过 1 星的英雄数，以及升星成功总次数 */
-      let upgradedHeroCount = 0;
-      let starUpCount = 0;
+      const progress = getProgress(tokenId);
+      const heroesBefore = progress.heroIds.size;
+      const starUpsBefore = progress.starUps;
+      let rateAborted = false;
+      let ownsSlot = false;
 
       try {
         addLog({
@@ -381,53 +396,67 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         for (const heroId of heroIds) {
-          if (shouldStop.value) break;
+          if (shouldStop.value || rateAborted) break;
 
-          // 每个英雄尝试最多10次升星（只要成功就继续，失败则跳过该英雄）
+          // 每个英雄最多连升 10 次；成功则继续下一级，业务性拒绝（材料不足/满星等）则换下一个
           for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
             try {
-              const res = await tokenStore.sendMessageWithPromise(
+              await sendStarCmdWithRetry(
                 tokenId,
                 "hero_heroupgradestar",
                 { heroId },
-                5000,
+                `${token.name} 英雄ID:${heroId}`,
               );
-              const ok = isCmdSuccess(res);
-
-              if (ok) {
-                starUpCount++;
-                // 第 1 次就成功，说明该英雄本次确实升了星；后续次数只累计次数
-                if (i === 1) upgradedHeroCount++;
+              progress.heroIds.add(heroId);
+              progress.starUps++;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
+                type: "success",
+              });
+            } catch (err) {
+              const stop = describeStarStop(err);
+              if (stop.kind === "rate") {
+                // 自动重试后仍被限频：停止本账号剩余武将，稍后在全部账号跑完后补跑
+                rateAborted = true;
                 addLog({
                   time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
-                  type: "success",
+                  message: `${token.name} 触发限频（操作太快），停止本账号剩余武将，切换到下一个账号`,
+                  type: "warning",
                 });
-                // 成功了继续尝试下一级，直到失败或达到10次
-              } else {
-                // 失败说明无法继续升星（碎片不足或满星），跳出循环处理下一个英雄
-                throw new Error("升星失败");
+              } else if (!stop.expected) {
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 英雄ID:${heroId} 升星异常（${stop.reason}）`,
+                  type: "warning",
+                });
               }
-            } catch (err) {
-              // 失败则停止当前英雄的升星尝试
+              // 该英雄无法继续升星（碎片不足/满星/状态不符/异常），换下一个英雄
               break;
             }
-            await new Promise((r) => setTimeout(r, delayConfig.action));
           }
         }
 
-        totalUpgradedHeroes += upgradedHeroCount;
-        totalStarUpCount += starUpCount;
-        tokenStatus.value[tokenId] = "completed";
+        tokenStatus.value[tokenId] = rateAborted ? "pending" : "completed";
+        const gainedHeroes = progress.heroIds.size - heroesBefore;
+        const gainedStars = progress.starUps - starUpsBefore;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 英雄升星完成：成功升星 ${upgradedHeroCount} 个英雄（共 ${starUpCount} 次） ===`,
-          type: upgradedHeroCount > 0 ? "success" : "warning",
+          message: rateAborted
+            ? `${token.name} === 英雄升星因限频提前结束：本次成功升星 ${gainedHeroes} 个英雄（共 ${gainedStars} 次），本账号累计 ${progress.heroIds.size} 个英雄（共 ${progress.starUps} 次） ===`
+            : `${token.name} === 英雄升星完成：成功升星 ${progress.heroIds.size} 个英雄（共 ${progress.starUps} 次） ===`,
+          type: rateAborted
+            ? "warning"
+            : progress.heroIds.size > 0
+              ? "success"
+              : "warning",
         });
       } catch (error) {
         console.error(error);
@@ -438,18 +467,76 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        // 只有真正占用过连接槽位才关闭连接并归还，避免把别的任务的槽位减掉
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
       }
+
+      return rateAborted;
     };
+
+    /** 账号间冷却：限频按账号计，换号时给刚跑完/被标记的账号留出恢复时间 */
+    const accountCooldownMs = Number.isFinite(
+      Number(delayConfig?.accountCooldown),
+    )
+      ? Number(delayConfig.accountCooldown)
+      : 30000;
+    let isFirstAccount = true;
+    /** 因限频中止的账号，全部账号跑完后补跑一轮 */
+    const deferredTokens = [];
 
     // 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）
     for (const tokenId of [...selectedTokens.value]) {
       if (shouldStop.value) break;
-      await runAccount(tokenId);
+      if (!isFirstAccount && accountCooldownMs > 0) {
+        await new Promise((r) => setTimeout(r, accountCooldownMs));
+        if (shouldStop.value) break;
+      }
+      isFirstAccount = false;
+      if (await runAccount(tokenId)) deferredTokens.push(tokenId);
     }
+
+    if (deferredTokens.length > 0 && !shouldStop.value) {
+      const names = deferredTokens
+        .map((id) => tokens.value.find((t) => t.id === id)?.name || id)
+        .join("、");
+      addLog({
+        time: new Date().toLocaleTimeString(),
+        message: `以下账号因限频中止，将在最后补跑：${names}`,
+        type: "info",
+      });
+
+      for (const tokenId of deferredTokens) {
+        if (shouldStop.value) break;
+        if (accountCooldownMs > 0) {
+          await new Promise((r) => setTimeout(r, accountCooldownMs));
+          if (shouldStop.value) break;
+        }
+        const abortedAgain = await runAccount(tokenId);
+        if (abortedAgain) {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokens.value.find((t) => t.id === tokenId)?.name || tokenId} 补跑仍被限频，本轮放弃，可稍后单独再跑`,
+            type: "warning",
+          });
+        }
+      }
+    }
+
     isRunning.value = false;
     currentRunningTokenId.value = null;
+
+    let totalUpgradedHeroes = 0;
+    let totalStarUpCount = 0;
+    for (const progress of accountProgress.values()) {
+      totalUpgradedHeroes += progress.heroIds.size;
+      totalStarUpCount += progress.starUps;
+    }
     message.success(
       `批量英雄升星结束：成功升星 ${totalUpgradedHeroes} 个英雄（共 ${totalStarUpCount} 次）`,
     );

@@ -94,6 +94,31 @@ function buildFn(name, overrides = {}) {
   };
   const scope = { ...defaults, ...overrides };
 
+  // 真实代码里的升星请求封装依赖全局闸门；单测只抽出单个函数，这里用等价的最薄包装，
+  // 关键是走 scope.tokenStore（测试覆盖 tokenStore 时也能生效）。
+  if (!scope.sendStarCmdWithRetry) {
+    scope.sendStarCmdWithRetry = async (tokenId, cmd, params) => {
+      const res = await scope.tokenStore.sendMessageWithPromise(
+        tokenId,
+        cmd,
+        params,
+        8000,
+      );
+      if (!scope.isCmdSuccess(res)) throw new Error("响应返回失败状态");
+      return res;
+    };
+  }
+  if (!scope.describeStarStop) {
+    scope.describeStarStop = (error) => {
+      const msg = error?.message || String(error || "");
+      if (msg.includes("400010"))
+        return { reason: "碎片/本体不足", expected: true, kind: "material" };
+      if (/400340|400312|200400|操作太快|操作过快/.test(msg))
+        return { reason: "重试后仍被限频", expected: false, kind: "rate" };
+      return { reason: msg, expected: false, kind: "unknown" };
+    };
+  }
+
   const proxy = new Proxy(scope, {
     has: () => true,
     get(target, key) {
@@ -245,7 +270,7 @@ test("batchHeroUpgrade: 成功响应体不含 code 时也能正确统计升星�
           // 真实实现成功时 resolve 的是响应体，不含信封 code
           return { role: {} };
         }
-        throw new Error("材料不足");
+        throw new Error("服务器错误: 400010 - 物品数量不足");
       },
       closeWebSocketConnection: () => {},
       getWebSocketStatus: () => "connected",
