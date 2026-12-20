@@ -1402,78 +1402,63 @@ export function createTasksItem(deps) {
           }
 
           // Check and claim point rewards (Moved out of loop to ensure execution)
+          // 俱乐部/个人任务进度奖励档位由服务端配置决定（当前最高 35 分档），
+          // 这里不再写死上限，而是循环领取直到积分全部领完或服务端不再推进
           try {
-            const progressMapres = await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "legion_getpayloadtask",
-              {},
-              5000,
-            );
+            const claimGroupProgress = async (group, label) => {
+              let lastClaimed = -1;
+              // 每次最多领取若干档，防止服务端异常导致死循环
+              for (let i = 0; i < 10; i++) {
+                const res = await tokenStore.sendMessageWithPromise(
+                  tokenId,
+                  "legion_getpayloadtask",
+                  {},
+                  5000,
+                );
+                const payloadTask = res?.payloadTask || res?.data?.payloadTask;
+                if (!payloadTask) return;
 
-            if (progressMapres && progressMapres.payloadTask) {
-              const legionPoint = progressMapres.payloadTask.legionPoint || 0;
-              const selfPoint = progressMapres.payloadTask.selfPoint || 0;
-              // progressMap key might be string or number, handle both safely
-              const progressMap = progressMapres.payloadTask.progressMap || {};
-              const taskGroupprogressMap =
-                progressMap[1] || progressMap["1"] || 0;
-              const selfPointprogressMap =
-                progressMap[2] || progressMap["2"] || 0;
+                const point =
+                  (group === 1 ? payloadTask.legionPoint : payloadTask.selfPoint) || 0;
+                const progressMap = payloadTask.progressMap || {};
+                const claimed = Number(
+                  progressMap[group] ?? progressMap[String(group)] ?? 0,
+                );
 
-              // Club Rewards - Claim all if progress is greater than claimed progress
-              if (
-                legionPoint > taskGroupprogressMap &&
-                taskGroupprogressMap < 25
-              ) {
+                // 积分已全部领取
+                if (point <= claimed) return;
+                // 上一次领取后服务端进度没有推进，避免重复请求
+                if (claimed === lastClaimed) return;
+                lastClaimed = claimed;
+
                 try {
                   await tokenStore.sendMessageWithPromise(
                     tokenId,
                     "legion_claimpayloadtaskprogress",
-                    { taskGroup: 1 },
+                    { taskGroup: group },
                     5000,
                   );
                   addLog({
                     time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取俱乐部任务奖励 (当前积分: ${legionPoint})`,
+                    message: `${token.name} 领取${label}任务奖励 (当前积分: ${point}, 已领取进度: ${claimed})`,
                     type: "success",
                   });
                   await new Promise((r) => setTimeout(r, 1000));
                 } catch (e) {
                   addLog({
                     time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取俱乐部任务奖励失败: ${e.message}`,
+                    message: `${token.name} 领取${label}任务奖励失败: ${e.message}`,
                     type: "error",
                   });
+                  return;
                 }
               }
+            };
 
-              // Personal Rewards - Claim all if progress is greater than claimed progress
-              if (
-                selfPoint > selfPointprogressMap &&
-                selfPointprogressMap < 25
-              ) {
-                try {
-                  await tokenStore.sendMessageWithPromise(
-                    tokenId,
-                    "legion_claimpayloadtaskprogress",
-                    { taskGroup: 2 },
-                    5000,
-                  );
-                  addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取个人任务奖励 (当前积分: ${selfPoint})`,
-                    type: "success",
-                  });
-                  await new Promise((r) => setTimeout(r, 1000));
-                } catch (e) {
-                  addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取个人任务奖励失败: ${e.message}`,
-                    type: "error",
-                  });
-                }
-              }
-            }
+            // 俱乐部任务进度奖励（taskGroup: 1）
+            await claimGroupProgress(1, "俱乐部");
+            // 个人任务进度奖励（taskGroup: 2）
+            await claimGroupProgress(2, "个人");
           } catch (err) {
             console.error("领取蟠桃园积分奖励异常:", err);
             addLog({
