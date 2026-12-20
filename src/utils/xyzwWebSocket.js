@@ -329,6 +329,7 @@ export function registerDefaultCommands(reg) {
 
     // 升星相关
     .register("hero_heroupgradestar")
+    .register("artifact_upgradestar")
     .register("book_upgrade")
     .register("book_claimpointreward")
 
@@ -1273,6 +1274,9 @@ export class XyzwWebSocketClient {
       hero_heroupgradestarresp: "hero_heroupgradestar",
       hero_heroupgradelevelresp: "hero_heroupgradelevel",
       hero_heroupgradeorderresp: "hero_heroupgradeorder",
+      artifact_upgradestarresp: "artifact_upgradestar",
+      artifact_loadresp: "artifact_load",
+      artifact_unloadresp: "artifact_unload",
       book_upgraderesp: "book_upgrade",
       book_claimpointrewardresp: "book_claimpointreward",
       // 军团信息

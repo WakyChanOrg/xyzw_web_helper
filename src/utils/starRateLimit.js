@@ -1,0 +1,216 @@
+/**
+ * 升星类命令（英雄升星 / 图鉴升星 / 图鉴领奖）的请求节奏与限频退避。
+ *
+ * ## 它解决的原始问题
+ * 批量页原来的并发模型是「一个账号一条 WebSocket，账号之间**并行**，账号内部靠
+ * `delayConfig.action` 固定 sleep 控速」。单账号够用，但多账号时全局请求速率 =
+ * 账号数 × (1 / 单账号间隔)：默认 300ms 时两个账号就是 6.7 次/秒，服务端的频控
+ * （400340 / 400312 / 200400「操作太快」）就把排在后面的账号挡在门外——
+ * 表现就是「勾多个号，只有第一个真在跑，其余账号提示成功但什么都没干」。
+ *
+ * ## 现在有两层
+ * 1. **账号串行**（`tasksItem` 里的 for-of，替代了 `Promise.all`）：一个账号跑完再跑
+ *    下一个，全局压力恒等于单账号，而单账号本来就能正常出结果。
+ * 2. **本模块的节拍闸门**：账号内部逐条请求按 `est` 间隔排队，撞限流乘性放大、
+ *    连续健康则加性下调（与 `utils/apexRateLimit.js` 同源的 AIMD），学习结果写
+ *    localStorage 跨会话沿用。它同时保留了「跨账号全局串行链」，万一将来恢复账号并行
+ *    也不会重演多账号限频。
+ *
+ * 效果：节奏不靠写死的常量，而是收敛到服务端真实容忍度（下限 300ms = 原版单账号间隔）。
+ */
+
+/**
+ * 全局最小间隔下限（ms）。
+ * 批量任务已改为**账号串行**，全局压力恒等于单账号；单账号 300ms 实测可正常跑完
+ * （原版就是 300ms 固定间隔），所以地板取 300，不再给更快的值。
+ */
+const EST_FLOOR = 300;
+
+/** 全局最小间隔上限（ms）：超过 5s 多半是全局限流/异常，再拉长没有意义 */
+const EST_CEIL = 5000;
+
+/** 初始间隔（ms）：串行后全局=单账号，从 500 起步即可，撞限流会按 1.8 倍回退 */
+const EST_DEFAULT = 500;
+
+/**
+ * 排期余量（ms）：贴边发送容易正好落在服务端冷却窗口上。
+ * 60ms 足够躲开定时器抖动，又不会明显拖慢节奏。
+ */
+const EST_MARGIN = 60;
+
+/** 被限流后的乘性放大系数 */
+const EST_GROW = 1.8;
+
+/** 连续成功后每次下调的步长（ms） */
+const EST_SHRINK = 120;
+
+/** 连续多少次「健康响应」才下调一次 */
+const OK_BEFORE_SHRINK = 3;
+
+/** 单条命令被限流后的最大自动重试次数 */
+const MAX_RETRY = 4;
+
+/** 学习结果持久化键 */
+const STORE_KEY = "star:estInterval:v1";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 限流类错误码：400340 实测为限频；400312 / 200400 同为「操作太快」 */
+const RATE_LIMIT_CODES = ["400340", "400312", "200400"];
+
+/**
+ * 判断错误是否为服务端限流（而不是业务拒绝）。
+ * @param {unknown} error 捕获到的异常
+ * @returns {boolean} 属于限流时为 true
+ */
+export const isStarRateLimited = (error) => {
+  const msg = error && error.message ? error.message : String(error || "");
+  return (
+    RATE_LIMIT_CODES.some((code) => msg.includes(code)) ||
+    msg.includes("操作太快") ||
+    msg.includes("操作过快")
+  );
+};
+
+const clampEst = (val) =>
+  Math.min(EST_CEIL, Math.max(EST_FLOOR, Math.round(val)));
+
+const loadEst = () => {
+  try {
+    if (typeof localStorage === "undefined") return EST_DEFAULT;
+    const saved = Number(localStorage.getItem(STORE_KEY));
+    return Number.isFinite(saved) && saved > 0 ? clampEst(saved) : EST_DEFAULT;
+  } catch {
+    return EST_DEFAULT;
+  }
+};
+
+/** 当前学习到的全局最小间隔（ms） */
+let est = loadEst();
+/** 下一条允许发送的时刻（ms 时间戳） */
+let nextAllowedAt = 0;
+/** 连续成功次数 */
+let okStreak = 0;
+
+const persistEst = () => {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(STORE_KEY, String(est));
+    }
+  } catch {
+    /* localStorage 不可用时忽略，下次会话用初始值 */
+  }
+};
+
+/** 截至此刻还在排队的请求数（用于日志文案，判断是不是在排队） */
+let pending = 0;
+
+/** 全局串行链：同一时刻只允许一条升星命令在途 */
+let chain = Promise.resolve();
+
+/**
+ * 当前学习到的全局请求间隔（ms），供日志/调试展示。
+ * @returns {number} 间隔毫秒数
+ */
+export const starEstMs = () => est;
+
+/**
+ * 还有多少请求排在当前这条后面。
+ * @returns {number} 排队数
+ */
+export const starQueueDepth = () => pending;
+
+/** 距离下一次允许发送还要等多久（ms） */
+const cooldownLeft = () => Math.max(0, nextAllowedAt - Date.now());
+
+/**
+ * 有效间隔 = 学习到的间隔 与 调用方要求的下限 中较大者。
+ * @param {number} minGap 调用方下限（例如 UI 里的「操作延迟」），0 表示不额外要求
+ * @returns {number} 毫秒
+ */
+const gapMs = (minGap) => Math.max(est, minGap || 0);
+
+/**
+ * 记一次「健康」响应。
+ * 业务性拒绝（碎片不足 / 已满星 / 状态不符）同样算健康：服务端明明受理了请求并给了
+ * 明确业务答复，说明这一发没有撞上限频。
+ */
+const noteHealthy = () => {
+  okStreak += 1;
+  if (okStreak >= OK_BEFORE_SHRINK) {
+    okStreak = 0;
+    est = clampEst(est - EST_SHRINK);
+    persistEst();
+  }
+};
+
+/**
+ * 记一次「被限流」：乘性放大间隔，并自被打回的时刻重新排期。
+ * @param {number} minGap 调用方下限
+ */
+const noteRateLimited = (minGap) => {
+  okStreak = 0;
+  est = clampEst(est * EST_GROW);
+  persistEst();
+  nextAllowedAt = Date.now() + gapMs(minGap) + EST_MARGIN;
+};
+
+/**
+ * 发送一条升星命令。
+ *
+ * 请求会进入全局串行链：先等全局冷却，再发送，收到响应后才放行下一条。
+ * 被限流（400340/400312/200400）时按学习到的间隔放大并自动重试；其它业务拒绝
+ * （碎片不足、已满星……）原样抛出，由调用方决定是否换下一个目标。
+ *
+ * @param {Function} task 实际发送函数，返回 Promise
+ * @param {object} [opt] 选项
+ * @param {string} [opt.label] 日志前缀（如「角色名 英雄ID:314」）
+ * @param {number} [opt.minGap] 间隔下限（ms），用于把 UI 里的「操作延迟」折进来，0 为不设
+ * @param {Function} [opt.onWait] 因全局冷却等待时的回调，参数为等待毫秒数
+ * @param {Function} [opt.onRetry] 命中限流准备重试时的回调，参数为 { attempt, waitMs }
+ * @param {number} [opt.maxRetry] 限流最大重试次数
+ * @returns {Promise<*>} task 的返回值
+ * @throws {Error} 重试耗尽或非限流错误时抛出原始异常
+ */
+export const runStarAction = async (
+  task,
+  { label = "", minGap = 0, onWait, onRetry, maxRetry = MAX_RETRY } = {},
+) => {
+  const run = async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      const wait = cooldownLeft();
+      if (wait > 0) {
+        onWait?.(wait, label);
+        await sleep(wait);
+      }
+      // 发送即占位：下一发从「这一发的发出时刻」起算，RTT 不叠加到间隔上
+      nextAllowedAt = Date.now() + gapMs(minGap) + EST_MARGIN;
+      try {
+        const res = await task();
+        noteHealthy();
+        return res;
+      } catch (error) {
+        // 业务拒绝（材料不足/满星/状态不符）说明没被限频，按健康响应处理，原样抛出
+        if (!isStarRateLimited(error)) {
+          noteHealthy();
+          throw error;
+        }
+        noteRateLimited(minGap);
+        if (attempt >= maxRetry) throw error;
+        onRetry?.({ attempt: attempt + 1, waitMs: cooldownLeft(), label });
+      }
+    }
+  };
+
+  pending += 1;
+  const queued = chain.then(run, run);
+  chain = queued.then(
+    () => {
+      pending = Math.max(0, pending - 1);
+    },
+    () => {
+      pending = Math.max(0, pending - 1);
+    },
+  );
+  return queued;
+};

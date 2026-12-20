@@ -1,5 +1,6 @@
 import { HERO_DICT } from "@/utils/HeroList";
 import { PEACH_TASKS } from "@/utils/PeachTaskIds";
+import { runStarAction, starEstMs } from "@/utils/starRateLimit";
 
 /**
  * 开箱、钓鱼、招募类任务
@@ -40,6 +41,160 @@ export function createTasksItem(deps) {
   const fishNames = { 1: "普通鱼竿", 2: "黄金鱼竿" };
 
   const heroIds = Object.keys(HERO_DICT).map(Number);
+
+  /**
+   * 判断一条已 resolve 的协议响应是否成功。
+   *
+   * `sendMessageWithPromise` 的实现是：业务失败（信封 code !== 0）直接 reject，
+   * 成功时 resolve 出来的是**响应体**（如 `{ role: {...} }`），信封里的 code 根本
+   * 不在这个对象上。所以「resolve 即成功」，绝不能再用 `res.code === 0` 判定，
+   * 否则每次成功的升星都会被当成失败。
+   */
+  const isCmdSuccess = (res) =>
+    !(res && typeof res.code === "number" && res.code !== 0);
+
+  /** 限频类错误码：400340 实测为限频；400312 / 200400 同为「操作太快」 */
+  const RATE_LIMIT_CODES = ["400340", "400312", "200400"];
+  const isRateLimitError = (error) => {
+    const msg = error?.message || String(error || "");
+    return (
+      RATE_LIMIT_CODES.some((code) => msg.includes(code)) ||
+      msg.includes("操作太快") ||
+      msg.includes("操作过快")
+    );
+  };
+
+  /** 限频后的最大自动重试次数（退避节奏由全局闸门的自适应间隔决定） */
+  const STAR_MAX_RATE_RETRY = 4;
+
+  /**
+   * 把升星类错误翻译成人话并区分是否属于正常终止。
+   *
+   * 400010 / 400000 / 400160 属于正常终止：碎片或本体不够、已满星，
+   * 升星到这一步本来就该停，不应算作异常刷警告。
+   * kind: material=材料不足 / full=已满星 / state=武将状态不支持 / rate=限频 / unknown=其它
+   */
+  const describeStarStop = (error) => {
+    const msg = error?.message || String(error || "");
+    if (msg.includes("400010"))
+      return { reason: "碎片/本体不足", expected: true, kind: "material" };
+    if (msg.includes("400000"))
+      return { reason: "没有可消耗的本体", expected: true, kind: "material" };
+    if (msg.includes("400160"))
+      return { reason: "已满星", expected: true, kind: "full" };
+    if (msg.includes("400150"))
+      return { reason: "该武将未装备鱼灵", expected: true, kind: "state" };
+    if (msg.includes("600010"))
+      return { reason: "图鉴材料/点数不足", expected: true, kind: "material" };
+    if (msg.includes("600020"))
+      return { reason: "图鉴暂无可领取的奖励", expected: true, kind: "empty" };
+    // 注意 200020 是另一个码，必须先排除，否则会被下面的 20002 误吞
+    if (msg.includes("200020"))
+      return { reason: msg, expected: false, kind: "unknown" };
+    if (msg.includes("20002"))
+      return { reason: "该武将状态不支持升星", expected: true, kind: "state" };
+    if (isRateLimitError(error))
+      return { reason: "重试后仍被限频", expected: false, kind: "rate" };
+    return { reason: msg, expected: false, kind: "unknown" };
+  };
+
+  /**
+   * 发送一条升星类命令：resolve 即成功 + 全局闸门排队 + 限频退避重试。
+   *
+   * @param {string} tokenId 账号连接
+   * @param {string} cmd 协议命令
+   * @param {object} params 命令参数
+   * @param {string} label 日志前缀（如「角色名 英雄ID:314」）
+   */
+  const sendStarCmdWithRetry = async (tokenId, cmd, params, label) => {
+    return runStarAction(
+      async () => {
+        const res = await tokenStore.sendMessageWithPromise(
+          tokenId,
+          cmd,
+          params,
+          8000,
+        );
+        if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
+        return res;
+      },
+      {
+        label,
+        // 把 UI 里的「操作延迟」作为全局间隔下限，失败请求同样受此节奏保护
+        minGap: delayConfig.action || 0,
+        onWait: (wait) => {
+          if (wait < 1500) return;
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${label} 排队等待 ${(wait / 1000).toFixed(1)}s（全局间隔 ${(starEstMs() / 1000).toFixed(1)}s）`,
+            type: "info",
+          });
+        },
+        onRetry: ({ attempt, waitMs }) => {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${label} 触发限频（400340/200400），间隔放大到 ${(starEstMs() / 1000).toFixed(1)}s，${(waitMs / 1000).toFixed(1)}s 后重试（${attempt}/${STAR_MAX_RATE_RETRY}）`,
+            type: "warning",
+          });
+        },
+        maxRetry: STAR_MAX_RATE_RETRY,
+      },
+    );
+  };
+
+  /**
+   * 账号串行执行器：一个账号跑完再跑下一个；账号间默认冷却 30s；
+   * 因限频被中止的账号在全部门跑完后补跑一轮。
+   *
+   * @param {Function} runAccount 单账号执行体，返回 true 表示因限频需补跑
+   */
+  const runAccountsSerial = async (runAccount) => {
+    const accountCooldownMs = Number.isFinite(
+      Number(delayConfig?.accountCooldown),
+    )
+      ? Number(delayConfig.accountCooldown)
+      : 30000;
+    let isFirstAccount = true;
+    /** 因限频被中止的账号，全部账号跑完后补跑一轮 */
+    const deferredTokens = [];
+
+    for (const tokenId of [...selectedTokens.value]) {
+      if (shouldStop.value) break;
+      if (!isFirstAccount && accountCooldownMs > 0) {
+        await new Promise((r) => setTimeout(r, accountCooldownMs));
+        if (shouldStop.value) break;
+      }
+      isFirstAccount = false;
+      if (await runAccount(tokenId)) deferredTokens.push(tokenId);
+    }
+
+    if (deferredTokens.length > 0 && !shouldStop.value) {
+      const names = deferredTokens
+        .map((id) => tokens.value.find((t) => t.id === id)?.name || id)
+        .join("、");
+      addLog({
+        time: new Date().toLocaleTimeString(),
+        message: `以下账号因限频中止，将在最后补跑：${names}`,
+        type: "info",
+      });
+
+      for (const tokenId of deferredTokens) {
+        if (shouldStop.value) break;
+        if (accountCooldownMs > 0) {
+          await new Promise((r) => setTimeout(r, accountCooldownMs));
+          if (shouldStop.value) break;
+        }
+        const abortedAgain = await runAccount(tokenId);
+        if (abortedAgain) {
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${tokens.value.find((t) => t.id === tokenId)?.name || tokenId} 补跑仍被限频，本轮放弃，可稍后单独再跑`,
+            type: "warning",
+          });
+        }
+      }
+    }
+  };
 
   const normalizeRedeemCodes = (codes) => {
     const rawCodes = Array.isArray(codes)
@@ -201,9 +356,14 @@ export function createTasksItem(deps) {
 
   /**
    * 批量英雄升星
+   *
+   * 账号串行 + 升星全局闸门：避免多账号并发触发 400340 导致后面账号没执行。
+   * 成功判定 resolve 即成功（isCmdSuccess），失败请求也经过闸门间隔，不再零延迟连发；
+   * 重试后仍限频则中止本账号、末尾补跑；按账号统计成功升星的英雄数（去重）与升星次数。
    */
   const batchHeroUpgrade = async () => {
     if (selectedTokens.value.length === 0) return;
+    if (isRunning.value) return;
 
     isRunning.value = true;
     shouldStop.value = false;
@@ -212,11 +372,27 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
+    /** 每个账号累计：成功升星的英雄集合（去重）与升星成功总次数 */
+    const accountStats = new Map();
+    const getStats = (tokenId) => {
+      let stats = accountStats.get(tokenId);
+      if (!stats) {
+        stats = { heroIds: new Set(), successes: 0 };
+        accountStats.set(tokenId, stats);
+      }
+      return stats;
+    };
+
+    const runAccount = async (tokenId) => {
+      if (shouldStop.value) return false;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      const stats = getStats(tokenId);
+      const heroesBefore = stats.heroIds.size;
+      const successesBefore = stats.successes;
+      let rateAborted = false;
+      let ownsSlot = false;
 
       try {
         addLog({
@@ -225,50 +401,66 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         for (const heroId of heroIds) {
-          if (shouldStop.value) break;
+          if (shouldStop.value || rateAborted) break;
 
-          // 每个英雄尝试最多10次升星（只要成功就继续，失败则跳过该英雄）
+          // 每个英雄最多尝试 10 次：成功继续下一级，业务性拒绝则换下一个英雄
           for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
             try {
-              const res = await tokenStore.sendMessageWithPromise(
+              await sendStarCmdWithRetry(
                 tokenId,
                 "hero_heroupgradestar",
                 { heroId },
-                5000,
+                `${token.name} 英雄ID:${heroId}`,
               );
-              const ok =
-                res &&
-                (res.code === 0 || res.success === true || res.result === 0);
-
-              if (ok) {
+              stats.heroIds.add(heroId);
+              stats.successes++;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
+                type: "success",
+              });
+            } catch (err) {
+              const stop = describeStarStop(err);
+              if (stop.kind === "rate") {
+                rateAborted = true;
                 addLog({
                   time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
-                  type: "success",
+                  message: `${token.name} 触发限频（操作太快），停止本账号剩余武将，切换到下一个账号`,
+                  type: "warning",
                 });
-                // 成功了继续尝试下一级，直到失败或达到10次
-              } else {
-                // 失败说明无法继续升星（碎片不足或满星），跳出循环处理下一个英雄
-                throw new Error("升星失败");
+              } else if (!stop.expected) {
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 英雄ID:${heroId} 升星异常（${stop.reason}）`,
+                  type: "warning",
+                });
               }
-            } catch (err) {
-              // 失败则停止当前英雄的升星尝试
+              // 该英雄无法继续升星（材料不足/满星/状态不符/异常），换下一个英雄
               break;
             }
-            await new Promise((r) => setTimeout(r, delayConfig.action));
           }
         }
 
-        tokenStatus.value[tokenId] = "completed";
+        tokenStatus.value[tokenId] = rateAborted ? "pending" : "completed";
+        const gainedHeroes = stats.heroIds.size - heroesBefore;
+        const gainedSuccesses = stats.successes - successesBefore;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 英雄升星完成 ===`,
-          type: "success",
+          message: rateAborted
+            ? `${token.name} === 英雄升星因限频提前结束：本次成功升星 ${gainedHeroes} 个英雄（共 ${gainedSuccesses} 次），本账号累计 ${stats.heroIds.size} 个英雄（共 ${stats.successes} 次） ===`
+            : `${token.name} === 英雄升星完成：成功升星 ${stats.heroIds.size} 个英雄（共 ${stats.successes} 次） ===`,
+          type: rateAborted
+            ? "warning"
+            : stats.heroIds.size > 0
+              ? "success"
+              : "warning",
         });
       } catch (error) {
         console.error(error);
@@ -279,22 +471,58 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        // 只有真正占用过连接槽位才关闭连接并归还，避免把别的任务槽位减掉
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
       }
-    });
 
-    await Promise.all(taskPromises);
+      return rateAborted;
+    };
+
+    await runAccountsSerial(runAccount);
+
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量英雄升星结束");
+
+    let totalHeroes = 0;
+    let totalSuccesses = 0;
+    for (const stats of accountStats.values()) {
+      totalHeroes += stats.heroIds.size;
+      totalSuccesses += stats.successes;
+    }
+    message.success(
+      `批量英雄升星结束：成功升星 ${totalHeroes} 个英雄（共 ${totalSuccesses} 次）`,
+    );
   };
 
   /**
-   * 批量图鉴升星
+   * 批量鱼灵升星
+   *
+   * 协议：
+   *   - artifact_upgradestar { heroId } —— 服务端只认 heroId，itemId 传什么都会被忽略；
+   *     缺 heroId 返回 400080，武将没装备鱼灵返回 400150。
+   *   - artifact_load { heroId, itemId, pearlId: 0 } / artifact_unload { heroId }
+   *     仓库里的鱼灵没装备在武将身上就升不了星，必须先临时装备到空槽武将、升完立即卸下。
+   *
+   * 星级判定：itemId 末位即星级（实测 16041 升一级变 16042），5 星为满星。
+   *   artifactBooks 里的 claimedStar 是图鉴领取等级，与当前星级无关
+   *   （实测 claimedStar=4 时 itemId 末位已是 5），不能拿它判星级。
+   *
+   * 省请求：
+   *   - 已满星 / 库存不足的鱼灵直接跳过，一次请求都不发；
+   *   - 升星循环次数按当前星级收敛（3 星最多再升 2 级），不会升满后还多打一次 400160；
+   *   - 多个武将装备同 itemId 的鱼灵共用库存池，避免重复消耗。
+   *
+   * 与英雄/图鉴升星共用账号串行 + 全局闸门 + 限频补跑机制。
    */
-  const batchBookUpgrade = async () => {
+  const batchArtifactUpgrade = async () => {
     if (selectedTokens.value.length === 0) return;
+    if (isRunning.value) return;
 
     isRunning.value = true;
     shouldStop.value = false;
@@ -303,11 +531,415 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
+    const ARTIFACT_MAX_STAR = 5;
+
+    /**
+     * 每升一级要消耗的同星本体数量，按 itemId 前两位的系列取。
+     * 依据品质规则：红/专属 1、橙 2、紫 5、蓝 20；
+     * 实测 16xx（蓝）升一级库存 65→44，扣掉装备占用的 1 个正好消耗 20，与表一致。
+     */
+    const ARTIFACT_UPGRADE_COST = {
+      11: 1,
+      12: 1,
+      13: 1,
+      14: 2,
+      15: 5,
+      16: 20,
+    };
+    const ARTIFACT_DEFAULT_COST = 5;
+
+    const upgradeCostOf = (itemId) =>
+      ARTIFACT_UPGRADE_COST[String(itemId).slice(0, 2)] ??
+      ARTIFACT_DEFAULT_COST;
+
+    /** itemId 末位即星级（1~5）；末位不在 1~5 时返回 0 表示识别不了 */
+    const artifactStarOf = (itemId) => {
+      const star = Number(String(itemId).slice(-1));
+      return star >= 1 && star <= ARTIFACT_MAX_STAR ? star : 0;
+    };
+
+    /** 每个账号累计：成功升星总次数、涉及的鱼灵种类（按 itemId 去重） */
+    const accountStats = new Map();
+    const getStats = (tokenId) => {
+      let stats = accountStats.get(tokenId);
+      if (!stats) {
+        stats = { itemIds: new Set(), successes: 0 };
+        accountStats.set(tokenId, stats);
+      }
+      return stats;
+    };
+
+    const runAccount = async (tokenId) => {
+      if (shouldStop.value) return false;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      const stats = getStats(tokenId);
+      const itemsBefore = stats.itemIds.size;
+      const successesBefore = stats.successes;
+      let rateAborted = false;
+      let ownsSlot = false;
+
+      try {
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `=== 开始鱼灵升星: ${token.name} ===`,
+          type: "info",
+        });
+
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
+
+        const fetchRole = async () => {
+          const res = await tokenStore.sendMessageWithPromise(
+            tokenId,
+            "role_getroleinfo",
+            {},
+            8000,
+          );
+          return getResponseRole(res);
+        };
+
+        let role = await fetchRole();
+        if (!role?.heroes) throw new Error("未能获取角色数据");
+
+        // ===== 阶段 A：武将身上已装备的鱼灵 =====
+        const equipped = [];
+        for (const [heroId, hero] of Object.entries(role.heroes || {})) {
+          const itemId = hero?.artifactId;
+          if (!itemId || itemId <= 0) continue;
+          equipped.push({
+            heroId: Number(heroId),
+            itemId,
+            star: artifactStarOf(itemId),
+            quantity: role.items?.[String(itemId)]?.quantity ?? 0,
+            cost: upgradeCostOf(itemId),
+          });
+        }
+
+        const maxStarCount = equipped.filter(
+          (t) => t.star === ARTIFACT_MAX_STAR,
+        ).length;
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `${token.name} 装备中鱼灵: ${equipped.length} 个${
+            maxStarCount > 0 ? `（其中 ${maxStarCount} 个已满星）` : ""
+          }`,
+          type: "info",
+        });
+
+        // 多个武将可能装备同 itemId 的鱼灵，它们共用同一批材料：
+        // 各自按完整库存算会重复消耗，第二个武将必然撞上 400000。
+        const stockPool = new Map();
+
+        for (const target of equipped) {
+          if (shouldStop.value || rateAborted) break;
+
+          const label = `${token.name} 武将${target.heroId}`;
+
+          // 满星不可能再升，直接跳过，省掉那次必然 400160 的请求
+          if (target.star === ARTIFACT_MAX_STAR) continue;
+
+          const poolKey = String(target.itemId);
+          if (!stockPool.has(poolKey)) {
+            stockPool.set(poolKey, target.quantity);
+          }
+
+          // 库存不够就直接跳过，不白发一次必然失败的请求
+          let remaining = stockPool.get(poolKey);
+          if (remaining < target.cost) {
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${label} 鱼灵${target.itemId} 库存不足(需${target.cost}，有${remaining})，跳过`,
+              type: "info",
+            });
+            continue;
+          }
+
+          // 末位可识别时按星级收敛循环次数（1 星最多升 4 级，4 星最多升 1 级）
+          const maxSteps =
+            target.star > 0
+              ? ARTIFACT_MAX_STAR - target.star
+              : ARTIFACT_MAX_STAR - 1;
+
+          for (let step = 0; step < maxSteps; step++) {
+            if (shouldStop.value || rateAborted) break;
+            if (remaining < target.cost) break;
+
+            try {
+              await sendStarCmdWithRetry(
+                tokenId,
+                "artifact_upgradestar",
+                { heroId: target.heroId },
+                label,
+              );
+              stats.successes++;
+              stats.itemIds.add(target.itemId);
+              remaining -= target.cost;
+              stockPool.set(poolKey, remaining);
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${label} 鱼灵升星成功（剩余本体${remaining}）`,
+                type: "success",
+              });
+            } catch (err) {
+              const stop = describeStarStop(err);
+              if (stop.kind === "rate") {
+                rateAborted = true;
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 触发限频（操作太快），停止本账号剩余鱼灵，切换到下一个账号`,
+                  type: "warning",
+                });
+              } else if (!stop.expected) {
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${label} 鱼灵升星异常（${stop.reason}）`,
+                  type: "warning",
+                });
+              }
+              break;
+            }
+          }
+        }
+
+        // ===== 阶段 B：仓库（未装备）的鱼灵 =====
+        // 协议只认 heroId，库存鱼灵必须先临时装备到空槽武将，升完立即 artifact_unload 还原。
+        if (!shouldStop.value && !rateAborted) {
+          // 重新拉一次：阶段 A 已经消耗掉一部分库存
+          role = await fetchRole();
+
+          /** 判定某个 itemId 是否为鱼灵：前 4 位能在 artifactBooks 里找到 */
+          const bookKeys = new Set(Object.keys(role?.artifactBooks || {}));
+          const isArtifactItem = (id) => {
+            const s = String(id);
+            return s.length === 5 && bookKeys.has(s.slice(0, 4));
+          };
+
+          // 已被武将装备的鱼灵（阶段 A 已处理）
+          const equippedIds = new Set(
+            Object.values(role?.heroes || {})
+              .map((h) => h?.artifactId)
+              .filter((id) => id > 0)
+              .map((id) => String(id)),
+          );
+
+          const candidates = [];
+          let insufficient = 0;
+          for (const [idStr, item] of Object.entries(role?.items || {})) {
+            const quantity = item?.quantity ?? 0;
+            if (quantity <= 0) continue;
+            if (equippedIds.has(idStr)) continue;
+            if (!isArtifactItem(idStr)) continue;
+
+            const itemId = Number(idStr);
+            const star = artifactStarOf(itemId);
+            // 末位是 1~4 星的鱼灵才还能升；5 星满星、认不出来的都不碰
+            if (star < 1 || star >= ARTIFACT_MAX_STAR) continue;
+
+            const cost = upgradeCostOf(itemId);
+            // 装备本身要占用 1 个本体，至少需要 cost + 1 才值得装备
+            if (quantity < cost + 1) {
+              insufficient++;
+              continue;
+            }
+            candidates.push({ itemId, star, quantity, cost });
+          }
+
+          addLog({
+            time: new Date().toLocaleTimeString(),
+            message: `${token.name} 仓库可升星鱼灵: ${candidates.length} 个${
+              insufficient > 0
+                ? `（另有 ${insufficient} 个库存不足已跳过）`
+                : ""
+            }`,
+            type: "info",
+          });
+
+          // 只找一次空槽武将，整个仓库阶段复用：每个鱼灵处理完都会卸下，槽位随即释放
+          let holderHeroId = 0;
+          const emptyEntry = Object.entries(role?.heroes || {}).find(
+            ([, h]) => !h?.artifactId || h.artifactId <= 0,
+          );
+          if (emptyEntry) holderHeroId = Number(emptyEntry[0]);
+          if (!holderHeroId && candidates.length > 0) {
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 没有空闲武将可临时装备，跳过仓库鱼灵`,
+              type: "warning",
+            });
+          }
+
+          for (const candidate of candidates) {
+            if (shouldStop.value || rateAborted || !holderHeroId) break;
+
+            // 装备会先占用 1 个本体，剩下的才是可消耗材料
+            let remaining = candidate.quantity - 1;
+            let loaded = false;
+            try {
+              await sendStarCmdWithRetry(
+                tokenId,
+                "artifact_load",
+                {
+                  heroId: holderHeroId,
+                  itemId: candidate.itemId,
+                  pearlId: 0,
+                },
+                `${token.name} 装备鱼灵${candidate.itemId}`,
+              );
+              loaded = true;
+
+              const maxSteps = ARTIFACT_MAX_STAR - candidate.star;
+              for (let step = 0; step < maxSteps; step++) {
+                if (shouldStop.value || rateAborted) break;
+                if (remaining < candidate.cost) break;
+
+                await sendStarCmdWithRetry(
+                  tokenId,
+                  "artifact_upgradestar",
+                  { heroId: holderHeroId },
+                  `${token.name} 仓库鱼灵${candidate.itemId}`,
+                );
+                stats.successes++;
+                stats.itemIds.add(candidate.itemId);
+                remaining -= candidate.cost;
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 仓库鱼灵${candidate.itemId} 升星成功（临时装备于武将${holderHeroId}，剩余本体${remaining}）`,
+                  type: "success",
+                });
+              }
+            } catch (err) {
+              const stop = describeStarStop(err);
+              if (stop.kind === "rate") {
+                rateAborted = true;
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 触发限频（操作太快），停止本账号剩余鱼灵，切换到下一个账号`,
+                  type: "warning",
+                });
+              } else if (!stop.expected) {
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 鱼灵${candidate.itemId} 处理异常（${stop.reason}）`,
+                  type: "warning",
+                });
+              }
+            } finally {
+              // 无论成功失败都必须卸下，避免鱼灵遗留在临时武将身上
+              if (loaded) {
+                try {
+                  await sendStarCmdWithRetry(
+                    tokenId,
+                    "artifact_unload",
+                    { heroId: holderHeroId },
+                    `${token.name} 卸下鱼灵${candidate.itemId}`,
+                  );
+                } catch (err) {
+                  addLog({
+                    time: new Date().toLocaleTimeString(),
+                    message: `${token.name} 武将${holderHeroId} 鱼灵卸下失败，请手动检查`,
+                    type: "error",
+                  });
+                  // 槽位可能仍被占用，停止后续以免继续往同一武将上塞
+                  holderHeroId = 0;
+                }
+              }
+            }
+          }
+        }
+
+        tokenStatus.value[tokenId] = rateAborted ? "pending" : "completed";
+        const gainedItems = stats.itemIds.size - itemsBefore;
+        const gainedSuccesses = stats.successes - successesBefore;
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: rateAborted
+            ? `${token.name} === 鱼灵升星因限频提前结束：本次成功升星 ${gainedSuccesses} 次（涉及 ${gainedItems} 种鱼灵），本账号累计 ${stats.successes} 次（${stats.itemIds.size} 种） ===`
+            : `${token.name} === 鱼灵升星完成：成功升星 ${stats.successes} 次（涉及 ${stats.itemIds.size} 种鱼灵） ===`,
+          type: rateAborted
+            ? "warning"
+            : stats.successes > 0
+              ? "success"
+              : "warning",
+        });
+      } catch (error) {
+        console.error(error);
+        tokenStatus.value[tokenId] = "failed";
+        addLog({
+          time: new Date().toLocaleTimeString(),
+          message: `鱼灵升星失败: ${error.message}`,
+          type: "error",
+        });
+      } finally {
+        // 只有真正占用过连接槽位才关闭连接并归还
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
+      }
+
+      return rateAborted;
+    };
+
+    await runAccountsSerial(runAccount);
+
+    isRunning.value = false;
+    currentRunningTokenId.value = null;
+
+    let totalItems = 0;
+    let totalSuccesses = 0;
+    for (const stats of accountStats.values()) {
+      totalItems += stats.itemIds.size;
+      totalSuccesses += stats.successes;
+    }
+    message.success(
+      `批量鱼灵升星结束：成功升星 ${totalSuccesses} 次（涉及 ${totalItems} 种鱼灵）`,
+    );
+  };
+
+  /**
+   * 批量图鉴升星
+   *
+   * 与英雄升星同一套账号串行 + 全局闸门 + 限频补跑机制；
+   * 统计成功升星次数及涉及的英雄数（去重）。
+   */
+  const batchBookUpgrade = async () => {
+    if (selectedTokens.value.length === 0) return;
+    if (isRunning.value) return;
+
+    isRunning.value = true;
+    shouldStop.value = false;
+
+    selectedTokens.value.forEach((id) => {
+      tokenStatus.value[id] = "waiting";
+    });
+
+    /** 每个账号累计：成功升星的英雄集合（去重）与升星成功总次数 */
+    const accountStats = new Map();
+    const getStats = (tokenId) => {
+      let stats = accountStats.get(tokenId);
+      if (!stats) {
+        stats = { heroIds: new Set(), successes: 0 };
+        accountStats.set(tokenId, stats);
+      }
+      return stats;
+    };
+
+    const runAccount = async (tokenId) => {
+      if (shouldStop.value) return false;
+
+      tokenStatus.value[tokenId] = "running";
+      const token = tokens.value.find((t) => t.id === tokenId);
+      const stats = getStats(tokenId);
+      const heroesBefore = stats.heroIds.size;
+      const successesBefore = stats.successes;
+      let rateAborted = false;
+      let ownsSlot = false;
 
       try {
         addLog({
@@ -316,50 +948,65 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         for (const heroId of heroIds) {
-          if (shouldStop.value) break;
+          if (shouldStop.value || rateAborted) break;
 
-          // 每个英雄尝试最多10次图鉴升星（只要成功就继续，失败则跳过该英雄）
+          // 每个英雄最多尝试 10 次图鉴升星：成功继续下一级，业务性拒绝则换下一个
           for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
             try {
-              const res = await tokenStore.sendMessageWithPromise(
+              await sendStarCmdWithRetry(
                 tokenId,
                 "book_upgrade",
                 { heroId },
-                5000,
+                `${token.name} 英雄ID:${heroId}`,
               );
-              const ok =
-                res &&
-                (res.code === 0 || res.success === true || res.result === 0);
-
-              if (ok) {
+              stats.heroIds.add(heroId);
+              stats.successes++;
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 英雄ID:${heroId} 图鉴升星成功 (第${i}次)`,
+                type: "success",
+              });
+            } catch (err) {
+              const stop = describeStarStop(err);
+              if (stop.kind === "rate") {
+                rateAborted = true;
                 addLog({
                   time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 英雄ID:${heroId} 图鉴升星成功 (第${i}次)`,
-                  type: "success",
+                  message: `${token.name} 触发限频（操作太快），停止本账号剩余武将，切换到下一个账号`,
+                  type: "warning",
                 });
-                // 成功了继续尝试下一级，直到失败或达到10次
-              } else {
-                // 失败说明无法继续图鉴升星（碎片不足或满星），跳出循环处理下一个英雄
-                throw new Error("图鉴升星失败");
+              } else if (!stop.expected) {
+                addLog({
+                  time: new Date().toLocaleTimeString(),
+                  message: `${token.name} 英雄ID:${heroId} 图鉴升星异常（${stop.reason}）`,
+                  type: "warning",
+                });
               }
-            } catch (err) {
-              // 失败则停止当前英雄的图鉴升星尝试
               break;
             }
-            await new Promise((r) => setTimeout(r, delayConfig.action));
           }
         }
 
-        tokenStatus.value[tokenId] = "completed";
+        tokenStatus.value[tokenId] = rateAborted ? "pending" : "completed";
+        const gainedHeroes = stats.heroIds.size - heroesBefore;
+        const gainedSuccesses = stats.successes - successesBefore;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 图鉴升星完成 ===`,
-          type: "success",
+          message: rateAborted
+            ? `${token.name} === 图鉴升星因限频提前结束：本次成功升星 ${gainedSuccesses} 次（涉及 ${gainedHeroes} 个英雄），本账号累计 ${stats.successes} 次（${stats.heroIds.size} 个英雄） ===`
+            : `${token.name} === 图鉴升星完成：成功升星 ${stats.successes} 次（涉及 ${stats.heroIds.size} 个英雄） ===`,
+          type: rateAborted
+            ? "warning"
+            : stats.successes > 0
+              ? "success"
+              : "warning",
         });
       } catch (error) {
         console.error(error);
@@ -370,22 +1017,42 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
       }
-    });
 
-    await Promise.all(taskPromises);
+      return rateAborted;
+    };
+
+    await runAccountsSerial(runAccount);
+
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量图鉴升星结束");
+
+    let totalHeroes = 0;
+    let totalSuccesses = 0;
+    for (const stats of accountStats.values()) {
+      totalHeroes += stats.heroIds.size;
+      totalSuccesses += stats.successes;
+    }
+    message.success(
+      `批量图鉴升星结束：成功升星 ${totalSuccesses} 次（涉及 ${totalHeroes} 个英雄）`,
+    );
   };
 
   /**
    * 批量领取图鉴奖励
+   *
+   * 同样走账号串行 + 全局闸门 + 限频补跑；统计每次成功领取次数。
    */
   const batchClaimStarRewards = async () => {
     if (selectedTokens.value.length === 0) return;
+    if (isRunning.value) return;
 
     isRunning.value = true;
     shouldStop.value = false;
@@ -394,11 +1061,26 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    const taskPromises = selectedTokens.value.map(async (tokenId) => {
-      if (shouldStop.value) return;
+    /** 每个账号累计：成功领取奖励次数 */
+    const accountStats = new Map();
+    const getStats = (tokenId) => {
+      let stats = accountStats.get(tokenId);
+      if (!stats) {
+        stats = { successes: 0 };
+        accountStats.set(tokenId, stats);
+      }
+      return stats;
+    };
+
+    const runAccount = async (tokenId) => {
+      if (shouldStop.value) return false;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
+      const stats = getStats(tokenId);
+      const successesBefore = stats.successes;
+      let rateAborted = false;
+      let ownsSlot = false;
 
       try {
         addLog({
@@ -407,43 +1089,59 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         for (let i = 1; i <= 10; i++) {
-          if (shouldStop.value) break;
+          if (shouldStop.value || rateAborted) break;
+
           try {
-            const res = await tokenStore.sendMessageWithPromise(
+            await sendStarCmdWithRetry(
               tokenId,
               "book_claimpointreward",
               {},
-              5000,
+              `${token.name} 领取图鉴奖励`,
             );
-            const ok =
-              res &&
-              (res.code === 0 || res.success === true || res.result === 0);
-
-            if (ok) {
+            stats.successes++;
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 领取图鉴奖励成功`,
+              type: "success",
+            });
+          } catch (err) {
+            const stop = describeStarStop(err);
+            if (stop.kind === "rate") {
+              rateAborted = true;
               addLog({
                 time: new Date().toLocaleTimeString(),
-                message: `${token.name} 领取图鉴奖励成功`,
-                type: "success",
+                message: `${token.name} 触发限频（操作太快），停止本账号剩余领取，切换到下一个账号`,
+                type: "warning",
               });
-            } else {
-              // 如果领取失败（比如没有奖励可领了），停止尝试
-              throw new Error("领取奖励失败");
+            } else if (!stop.expected) {
+              addLog({
+                time: new Date().toLocaleTimeString(),
+                message: `${token.name} 领取图鉴奖励异常（${stop.reason}）`,
+                type: "warning",
+              });
             }
-          } catch (err) {
-            // 失败则停止尝试
+            // 领取失败（奖励已领完/限频/异常）停止本账号领取
             break;
           }
-          await new Promise((r) => setTimeout(r, delayConfig.action));
         }
 
-        tokenStatus.value[tokenId] = "completed";
+        tokenStatus.value[tokenId] = rateAborted ? "pending" : "completed";
+        const gained = stats.successes - successesBefore;
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 领取图鉴奖励完成 ===`,
-          type: "success",
+          message: rateAborted
+            ? `${token.name} === 领取图鉴奖励因限频提前结束：本次成功领取 ${gained} 次，本账号累计 ${stats.successes} 次 ===`
+            : `${token.name} === 领取图鉴奖励完成：成功领取 ${stats.successes} 次 ===`,
+          type: rateAborted
+            ? "warning"
+            : stats.successes > 0
+              ? "success"
+              : "warning",
         });
       } catch (error) {
         console.error(error);
@@ -454,15 +1152,28 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
       }
-    });
 
-    await Promise.all(taskPromises);
+      return rateAborted;
+    };
+
+    await runAccountsSerial(runAccount);
+
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量领取图鉴奖励结束");
+
+    let totalSuccesses = 0;
+    for (const stats of accountStats.values()) {
+      totalSuccesses += stats.successes;
+    }
+    message.success(`批量领取图鉴奖励结束：成功领取 ${totalSuccesses} 次`);
   };
 
   /**
@@ -623,78 +1334,69 @@ export function createTasksItem(deps) {
           }
 
           // Check and claim point rewards (Moved out of loop to ensure execution)
+          // 进度奖励档位为 5/10/15/20/25/30/35（俱乐部/个人最高均为 35 档）。
+          // 服务端每次领取可能只推进一档，因此这里循环领取直到积分领完；
+          // 每次领取前重新拉取 progressMap，避免使用过期进度。
           try {
-            const progressMapres = await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "legion_getpayloadtask",
-              {},
-              5000,
-            );
+            const MAX_PROGRESS_TIER = 35;
+            const claimGroupProgress = async (group, label) => {
+              let lastClaimed = -1;
+              // 最多尝试若干轮，防止服务端异常时死循环
+              for (let i = 0; i < 10; i++) {
+                const progressMapres = await tokenStore.sendMessageWithPromise(
+                  tokenId,
+                  "legion_getpayloadtask",
+                  {},
+                  5000,
+                );
+                const payloadTask =
+                  progressMapres?.payloadTask ||
+                  progressMapres?.data?.payloadTask;
+                if (!payloadTask) return;
 
-            if (progressMapres && progressMapres.payloadTask) {
-              const legionPoint = progressMapres.payloadTask.legionPoint || 0;
-              const selfPoint = progressMapres.payloadTask.selfPoint || 0;
-              // progressMap key might be string or number, handle both safely
-              const progressMap = progressMapres.payloadTask.progressMap || {};
-              const taskGroupprogressMap =
-                progressMap[1] || progressMap["1"] || 0;
-              const selfPointprogressMap =
-                progressMap[2] || progressMap["2"] || 0;
+                const point =
+                  (group === 1
+                    ? payloadTask.legionPoint
+                    : payloadTask.selfPoint) || 0;
+                const progressMap = payloadTask.progressMap || {};
+                const claimed = Number(
+                  progressMap[group] ?? progressMap[String(group)] ?? 0,
+                );
 
-              // Club Rewards - Claim all if progress is greater than claimed progress
-              if (
-                legionPoint > taskGroupprogressMap &&
-                taskGroupprogressMap < 25
-              ) {
+                // 积分已全部领取，或已达最高 35 档
+                if (point <= claimed || claimed >= MAX_PROGRESS_TIER) return;
+                // 上一次领取后服务端进度没有推进，避免重复请求
+                if (claimed === lastClaimed) return;
+                lastClaimed = claimed;
+
                 try {
                   await tokenStore.sendMessageWithPromise(
                     tokenId,
                     "legion_claimpayloadtaskprogress",
-                    { taskGroup: 1 },
+                    { taskGroup: group },
                     5000,
                   );
                   addLog({
                     time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取俱乐部任务奖励 (当前积分: ${legionPoint})`,
+                    message: `${token.name} 领取${label}任务奖励 (当前积分: ${point}, 已领取进度: ${claimed})`,
                     type: "success",
                   });
                   await new Promise((r) => setTimeout(r, 1000));
                 } catch (e) {
                   addLog({
                     time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取俱乐部任务奖励失败: ${e.message}`,
+                    message: `${token.name} 领取${label}任务奖励失败: ${e.message}`,
                     type: "error",
                   });
+                  return;
                 }
               }
+            };
 
-              // Personal Rewards - Claim all if progress is greater than claimed progress
-              if (
-                selfPoint > selfPointprogressMap &&
-                selfPointprogressMap < 25
-              ) {
-                try {
-                  await tokenStore.sendMessageWithPromise(
-                    tokenId,
-                    "legion_claimpayloadtaskprogress",
-                    { taskGroup: 2 },
-                    5000,
-                  );
-                  addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取个人任务奖励 (当前积分: ${selfPoint})`,
-                    type: "success",
-                  });
-                  await new Promise((r) => setTimeout(r, 1000));
-                } catch (e) {
-                  addLog({
-                    time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取个人任务奖励失败: ${e.message}`,
-                    type: "error",
-                  });
-                }
-              }
-            }
+            // 俱乐部任务进度奖励 (taskGroup: 1)，最高 35 档
+            await claimGroupProgress(1, "俱乐部");
+            // 个人任务进度奖励 (taskGroup: 2)，最高 35 档
+            await claimGroupProgress(2, "个人");
           } catch (err) {
             console.error("领取蟠桃园积分奖励异常:", err);
             addLog({
@@ -1640,6 +2342,7 @@ export function createTasksItem(deps) {
     batchFish,
     batchRecruit,
     batchHeroUpgrade,
+    batchArtifactUpgrade,
     batchBookUpgrade,
     batchClaimStarRewards,
     batchClaimPeachTasks,
