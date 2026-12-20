@@ -111,14 +111,6 @@ const addLog = (messageText, type = "info") => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * 判断已 resolve 的协议响应是否成功。
- * sendMessageWithPromise 业务失败时会 reject，成功时 resolve 出来的是响应体
- * （如 { role: {...} }），信封里的 code 不在响应体上，所以不能用 res.code 判定。
- */
-const isCmdSuccess = (res) =>
-  !(res && typeof res.code === "number" && res.code !== 0);
-
 /** 启动仅英雄升星 */
 const startHeroUpgrade = async () => {
   state.value.stopRequested = false;
@@ -186,7 +178,8 @@ const runHeroUpgrade = async (mod) => {
             { heroId },
             8000,
           );
-          const ok = isCmdSuccess(res);
+          const ok =
+            res && (res.code === 0 || res.success === true || res.result === 0);
           addLog(`英雄ID:${heroId} 升星第${i}/10次`, ok ? "success" : "error");
           if (!ok) throw new Error("升星失败");
         } catch (err) {
@@ -237,7 +230,8 @@ const runBookUpgrade = async (mod) => {
             { heroId },
             8000,
           );
-          const ok = isCmdSuccess(res);
+          const ok =
+            res && (res.code === 0 || res.success === true || res.result === 0);
           addLog(
             `英雄ID:${heroId} 图鉴升星第${i}/10次`,
             ok ? "success" : "error",
@@ -289,7 +283,8 @@ const runClaimRewards = async (mod) => {
           {},
           8000,
         );
-        const ok = isCmdSuccess(res);
+        const ok =
+          res && (res.code === 0 || res.success === true || res.result === 0);
         addLog(`领取图鉴奖励第${i}/10次`, ok ? "success" : "error");
         if (!ok) throw new Error("领取奖励失败");
         state.value.done++;

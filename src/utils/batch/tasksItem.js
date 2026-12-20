@@ -1,6 +1,5 @@
 import { HERO_DICT } from "@/utils/HeroList";
 import { PEACH_TASKS } from "@/utils/PeachTaskIds";
-import { runStarAction, starEstMs } from "@/utils/starRateLimit";
 
 /**
  * 开箱、钓鱼、招募类任务
@@ -41,145 +40,6 @@ export function createTasksItem(deps) {
   const fishNames = { 1: "普通鱼竿", 2: "黄金鱼竿" };
 
   const heroIds = Object.keys(HERO_DICT).map(Number);
-
-  /**
-   * 判断一条已 resolve 的协议响应是否成功。
-   *
-   * `sendMessageWithPromise` 的实现是：业务失败（信封 code !== 0）直接 reject，
-   * 成功时 resolve 出来的是**响应体**（如 `{ role: {...} }`），信封里的 code 根本
-   * 不在这个对象上。所以「resolve 即成功」，绝不能再用 `res.code === 0` 判定，
-   * 否则每次成功的升星都会被当成失败。
-   */
-  const isCmdSuccess = (res) =>
-    !(res && typeof res.code === "number" && res.code !== 0);
-
-  /**
-   * 升星类请求的节奏**全部**由 `utils/starRateLimit.js` 的跨账号闸门负责，循环里不再
-   * 额外 sleep。历史坑：闸门 800ms + 本账号 300ms 两次等待是叠加的，单账号一轮 60 多个
-   * 武将白白多花约 20 秒，且业务性失败还会把自适应间隔锁死在 800ms。
-   * UI 里的「操作延迟」没有丢，它作为 `minGap` 传给闸门，成为全局间隔的下限。
-   */
-
-  /**
-   * 限频类错误码：400340 实测为限频（参考 PeachInfoV2 的 RATE_LIMIT_CODE），
-   * 400312 / 200400 同样是「操作太快」，都属于「等一会儿再来」而非业务失败。
-   */
-  const RATE_LIMIT_CODES = ["400340", "400312", "200400"];
-  const isRateLimitError = (error) => {
-    const msg = error?.message || String(error || "");
-    return (
-      RATE_LIMIT_CODES.some((code) => msg.includes(code)) ||
-      msg.includes("操作太快") ||
-      msg.includes("操作过快")
-    );
-  };
-
-  /** 限频后的最大自动重试次数（退避节奏由全局闸门的自适应间隔决定） */
-  const STAR_MAX_RATE_RETRY = 4;
-
-  /**
-   * 把升星类错误翻译成人话。
-   *
-   * 400010 / 400000 / 400160 属于**正常终止**：碎片或本体不够、已满星，
-   * 升星到这一步本来就该停，不是代码故障；只有剩下的未知码才算真异常。
-   *
-   * `kind` 用来区分「为什么停」，供调用方决定要不要提示：
-   *   material=材料不足 / full=已满星 / state=该武将状态不接受升星 / rate=限频 / unknown=其它
-   *
-   * @param {Error} error 捕获到的错误
-   * @returns {{ reason: string, expected: boolean, kind: string }}
-   */
-  const describeStarStop = (error) => {
-    const msg = error?.message || String(error || "");
-    if (msg.includes("400010"))
-      return { reason: "碎片/本体不足", expected: true, kind: "material" };
-    if (msg.includes("400000"))
-      return { reason: "没有可消耗的本体", expected: true, kind: "material" };
-    if (msg.includes("400160"))
-      return { reason: "已满星", expected: true, kind: "full" };
-    if (msg.includes("400150"))
-      return { reason: "该武将未装备鱼灵", expected: true, kind: "state" };
-    // 600010 出现在图鉴模块：空参数报 20002（缺字段），带 heroId 后报 600010，
-    // 说明字段被接受、是「图鉴条件不满足」，按正常跳过处理
-    if (msg.includes("600010"))
-      return { reason: "图鉴材料/点数不足", expected: true, kind: "material" };
-    /**
-     * 600020 出现在「领取图鉴奖励」：与 600010 同属图鉴模块的业务码，出现在领奖被拒时，
-     * 语义按「这一档没有可领的奖励」处理（客户端已把点数能领的都领完了）。
-     * 归入正常跳过，不再当「未知错误」刷红字；若某账号一次都没领到，完成行会带上这个原因，
-     * 便于区分「真的没奖励」和「接口变了」。
-     */
-    if (msg.includes("600020"))
-      return { reason: "图鉴暂无可领取的奖励", expected: true, kind: "empty" };
-    // 注意 200020 是另一个码，必须先排除，否则会被下面的 20002 误吞
-    if (msg.includes("200020"))
-      return { reason: msg, expected: false, kind: "unknown" };
-    /**
-     * 20002 = 「参数缺失或武将状态不符合条件」。
-     *
-     * 判据：同一批请求里其它武将能正常升星（或报 400010 碎片不足），说明 `{heroId}` 这个
-     * 参数是对的；只有个别武将报 20002，就是**该武将当前状态不接受升星**（典型如星级/进阶
-     * 已顶格、或已进入觉醒分支），不是代码故障。实测例：8181 号 107(吕布) star=30、
-     * level=6000、order=19 全满，报 20002，而其它武将正常。
-     * 因此归入「正常跳过」，不再当异常刷警告——但调用方会统计数量，全部被拒时单独告警。
-     */
-    if (msg.includes("20002"))
-      return { reason: "该武将状态不支持升星", expected: true, kind: "state" };
-    if (isRateLimitError(error))
-      return { reason: "重试后仍被限频", expected: false, kind: "rate" };
-    return { reason: msg, expected: false, kind: "unknown" };
-  };
-
-  /**
-   * 发送升星类命令。
-   *
-   * 限频退避交给 `utils/starRateLimit.js` 的**跨账号全局闸门**：所有账号的升星请求排在
-   * 同一条串行链上，间隔按服务端反馈自适应。原先这里只有「本账号 sleep + 被打回后
-   * 2s/4s/6s 硬退避」——多账号并行时全局速率仍随账号数线性放大，后面的账号一上来
-   * 就被限流，正是「勾多个账号时部分账号实际没执行」的来源。
-   *
-   * @param {string} tokenId 账号连接
-   * @param {string} cmd 协议命令
-   * @param {object} params 命令参数
-   * @param {string} label 日志前缀（如「角色名 武将ID:314」）
-   */
-  const sendStarCmdWithRetry = async (tokenId, cmd, params, label) => {
-    return runStarAction(
-      async () => {
-        const res = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          cmd,
-          params,
-          8000,
-        );
-        if (!isCmdSuccess(res)) throw new Error("响应返回失败状态");
-        return res;
-      },
-      {
-        label,
-        // 把 UI 里的「操作延迟」并进闸门，作为全局间隔的下限：
-        // 保留用户可调的节奏，同时避免「全局 800ms + 本账号 300ms」两次等待叠加。
-        minGap: delayConfig.action || 0,
-        // 只在排到较长冷却时才提示，避免每个请求刷一行日志
-        onWait: (wait) => {
-          if (wait < 1500) return;
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${label} 排队等待 ${(wait / 1000).toFixed(1)}s（全局间隔 ${(starEstMs() / 1000).toFixed(1)}s）`,
-            type: "info",
-          });
-        },
-        onRetry: ({ attempt, waitMs }) => {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${label} 触发限频（400340/200400），间隔放大到 ${(starEstMs() / 1000).toFixed(1)}s，${(waitMs / 1000).toFixed(1)}s 后重试（${attempt}/${STAR_MAX_RATE_RETRY}）`,
-            type: "warning",
-          });
-        },
-        maxRetry: STAR_MAX_RATE_RETRY,
-      },
-    );
-  };
 
   const normalizeRedeemCodes = (codes) => {
     const rawCodes = Array.isArray(codes)
@@ -341,20 +201,9 @@ export function createTasksItem(deps) {
 
   /**
    * 批量英雄升星
-   *
-   * 曾经的问题：
-   * 1. 判定：`sendMessageWithPromise` 成功时 resolve 的是响应体（没有信封 code），
-   *    旧代码按 `res.code === 0` 判断，把所有成功都当失败 → 每个英雄只试一次、计数为 0。
-   * 2. 限频：旧代码失败即 `break` 且跳过循环末尾的 sleep，60 多个武将会零间隔连发；
-   *    多账号串行时后跑的账号容易撞 400340「操作太快」，所有请求被拒 → 看起来没执行且计数 0。
-   *    现在统一走 `sendStarCmdWithRetry`（全局串行闸门 + 限频自适应重试），
-   *    重试后仍限频则中止本账号、末尾补跑，并在账号之间保留冷却时间。
-   * 3. 计数：只有 resolve 成功才写入 Set（同一英雄升多级只计 1 个英雄），
-   *    升星次数逐次累计，不再依赖「第 1 次就成功」这个假设。
    */
   const batchHeroUpgrade = async () => {
     if (selectedTokens.value.length === 0) return;
-    if (isRunning.value) return;
 
     isRunning.value = true;
     shouldStop.value = false;
@@ -363,31 +212,11 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    /** 跨轮次记录每个账号的成功英雄集合与总次数（补跑时继续累加，不重复计英雄） */
-    const accountProgress = new Map();
-    const getProgress = (tokenId) => {
-      let progress = accountProgress.get(tokenId);
-      if (!progress) {
-        progress = { heroIds: new Set(), starUps: 0 };
-        accountProgress.set(tokenId, progress);
-      }
-      return progress;
-    };
-
-    /**
-     * 单账号执行体。
-     * @returns {Promise<boolean>} 因限频被中止时返回 true（需要末尾补跑）
-     */
-    const runAccount = async (tokenId) => {
-      if (shouldStop.value) return false;
+    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+      if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
-      const progress = getProgress(tokenId);
-      const heroesBefore = progress.heroIds.size;
-      const starUpsBefore = progress.starUps;
-      let rateAborted = false;
-      let ownsSlot = false;
 
       try {
         addLog({
@@ -396,67 +225,50 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId, 2, (owned) => {
-          ownsSlot = owned;
-        });
+        await ensureConnection(tokenId);
 
         for (const heroId of heroIds) {
-          if (shouldStop.value || rateAborted) break;
+          if (shouldStop.value) break;
 
-          // 每个英雄最多连升 10 次；成功则继续下一级，业务性拒绝（材料不足/满星等）则换下一个
+          // 每个英雄尝试最多10次升星（只要成功就继续，失败则跳过该英雄）
           for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
             try {
-              await sendStarCmdWithRetry(
+              const res = await tokenStore.sendMessageWithPromise(
                 tokenId,
                 "hero_heroupgradestar",
                 { heroId },
-                `${token.name} 英雄ID:${heroId}`,
+                5000,
               );
-              progress.heroIds.add(heroId);
-              progress.starUps++;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
-                type: "success",
-              });
-            } catch (err) {
-              const stop = describeStarStop(err);
-              if (stop.kind === "rate") {
-                // 自动重试后仍被限频：停止本账号剩余武将，稍后在全部账号跑完后补跑
-                rateAborted = true;
+              const ok =
+                res &&
+                (res.code === 0 || res.success === true || res.result === 0);
+
+              if (ok) {
                 addLog({
                   time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 触发限频（操作太快），停止本账号剩余武将，切换到下一个账号`,
-                  type: "warning",
+                  message: `${token.name} 英雄ID:${heroId} 升星成功 (第${i}次)`,
+                  type: "success",
                 });
-              } else if (!stop.expected) {
-                addLog({
-                  time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 英雄ID:${heroId} 升星异常（${stop.reason}）`,
-                  type: "warning",
-                });
+                // 成功了继续尝试下一级，直到失败或达到10次
+              } else {
+                // 失败说明无法继续升星（碎片不足或满星），跳出循环处理下一个英雄
+                throw new Error("升星失败");
               }
-              // 该英雄无法继续升星（碎片不足/满星/状态不符/异常），换下一个英雄
+            } catch (err) {
+              // 失败则停止当前英雄的升星尝试
               break;
             }
+            await new Promise((r) => setTimeout(r, delayConfig.action));
           }
         }
 
-        tokenStatus.value[tokenId] = rateAborted ? "pending" : "completed";
-        const gainedHeroes = progress.heroIds.size - heroesBefore;
-        const gainedStars = progress.starUps - starUpsBefore;
+        tokenStatus.value[tokenId] = "completed";
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: rateAborted
-            ? `${token.name} === 英雄升星因限频提前结束：本次成功升星 ${gainedHeroes} 个英雄（共 ${gainedStars} 次），本账号累计 ${progress.heroIds.size} 个英雄（共 ${progress.starUps} 次） ===`
-            : `${token.name} === 英雄升星完成：成功升星 ${progress.heroIds.size} 个英雄（共 ${progress.starUps} 次） ===`,
-          type: rateAborted
-            ? "warning"
-            : progress.heroIds.size > 0
-              ? "success"
-              : "warning",
+          message: `${token.name} === 英雄升星完成 ===`,
+          type: "success",
         });
       } catch (error) {
         console.error(error);
@@ -467,465 +279,15 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        // 只有真正占用过连接槽位才关闭连接并归还，避免把别的任务的槽位减掉
-        if (ownsSlot) {
-          try {
-            tokenStore.closeWebSocketConnection(tokenId);
-          } finally {
-            releaseConnectionSlot();
-          }
-        }
+        tokenStore.closeWebSocketConnection(tokenId);
+        releaseConnectionSlot();
       }
-
-      return rateAborted;
-    };
-
-    /** 账号间冷却：限频按账号计，换号时给刚跑完/被标记的账号留出恢复时间 */
-    const accountCooldownMs = Number.isFinite(
-      Number(delayConfig?.accountCooldown),
-    )
-      ? Number(delayConfig.accountCooldown)
-      : 30000;
-    let isFirstAccount = true;
-    /** 因限频中止的账号，全部账号跑完后补跑一轮 */
-    const deferredTokens = [];
-
-    // 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）
-    for (const tokenId of [...selectedTokens.value]) {
-      if (shouldStop.value) break;
-      if (!isFirstAccount && accountCooldownMs > 0) {
-        await new Promise((r) => setTimeout(r, accountCooldownMs));
-        if (shouldStop.value) break;
-      }
-      isFirstAccount = false;
-      if (await runAccount(tokenId)) deferredTokens.push(tokenId);
-    }
-
-    if (deferredTokens.length > 0 && !shouldStop.value) {
-      const names = deferredTokens
-        .map((id) => tokens.value.find((t) => t.id === id)?.name || id)
-        .join("、");
-      addLog({
-        time: new Date().toLocaleTimeString(),
-        message: `以下账号因限频中止，将在最后补跑：${names}`,
-        type: "info",
-      });
-
-      for (const tokenId of deferredTokens) {
-        if (shouldStop.value) break;
-        if (accountCooldownMs > 0) {
-          await new Promise((r) => setTimeout(r, accountCooldownMs));
-          if (shouldStop.value) break;
-        }
-        const abortedAgain = await runAccount(tokenId);
-        if (abortedAgain) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${tokens.value.find((t) => t.id === tokenId)?.name || tokenId} 补跑仍被限频，本轮放弃，可稍后单独再跑`,
-            type: "warning",
-          });
-        }
-      }
-    }
-
-    isRunning.value = false;
-    currentRunningTokenId.value = null;
-
-    let totalUpgradedHeroes = 0;
-    let totalStarUpCount = 0;
-    for (const progress of accountProgress.values()) {
-      totalUpgradedHeroes += progress.heroIds.size;
-      totalStarUpCount += progress.starUps;
-    }
-    message.success(
-      `批量英雄升星结束：成功升星 ${totalUpgradedHeroes} 个英雄（共 ${totalStarUpCount} 次）`,
-    );
-  };
-
-  /**
-   * 批量鱼灵升星
-   *
-   * 协议：artifact_upgradestar，body 为 { heroId }
-   *   - 实测服务端只认 heroId，itemId 传什么都被忽略；
-   *     缺 heroId 返回 400080，武将没装备鱼灵返回 400150。
-   *
-   * 星级来源：itemId 末位（1~5，5 为满星；实测 16041 升一级变 16042）。
-   *   注意 artifactBooks 里的 claimedStar 是图鉴领取等级，与当前星级不一致
-   *   （实测 claimedStar=4 时 itemId 已末位 5），不能用来判星级。
-   *
-   * 两阶段：
-   *   A. 武将已装备的鱼灵 —— 直接 artifact_upgradestar { heroId }
-   *   B. 仓库未装备的鱼灵 —— 协议只认 heroId，必须先 artifact_load 到空槽武将，
-   *      升完立即 artifact_unload 还原
-   *
-   * 省请求：
-   *   - 满星（末位 5）与库存不足的直接跳过，不发任何请求；
-   *   - 循环次数按当前星级收敛（3星最多再升2级），避免升满后多打一次 400160；
-   *   - 同 itemId 的多把鱼灵共用库存池，避免重复消耗。
-   *   高频请求若返回 400340/400312/200400「操作太快」，由 sendStarCmdWithRetry 退避重试。
-   *
-   * 服务端错误码（均视为“正常跳过”，不中断任务、不打日志）：
-   *   400000 材料不足 / 400150 该武将未装备鱼灵 / 400160 已满星
-   */
-  const ARTIFACT_MAX_STAR = 5;
-
-  /** 鱼灵操作最小间隔：服务端对高频请求会返回 200400「操作太快」 */
-  const ARTIFACT_MIN_DELAY = 600;
-
-  /**
-   * 各图鉴系列的升星消耗（每升一级需要的同星本体数量）。
-   * 依据游戏品质规则：红/专属 1、橙 2、紫 5、蓝 20；
-   * 实测 16xx（蓝）升一级库存 65→44，扣掉装备占用的 1 个正好消耗 20，与表一致。
-   *
-   * 作用：装备到武将之前先判断库存，不够就直接跳过，
-   * 避免「装备→必然失败→卸下」这三次无谓请求。
-   */
-  const ARTIFACT_UPGRADE_COST = {
-    11: 1,
-    12: 1,
-    13: 1,
-    14: 2,
-    15: 5,
-    16: 20,
-  };
-  /** 未知系列按中位值保守处理，宁可少跑也不白跑 */
-  const ARTIFACT_DEFAULT_COST = 5;
-
-  const upgradeCostOf = (itemId) => {
-    const prefix = String(itemId).slice(0, 2);
-    return ARTIFACT_UPGRADE_COST[prefix] ?? ARTIFACT_DEFAULT_COST;
-  };
-
-  /**
-   * 从 itemId 末位取当前星级（1~5，5 为满星）。
-   * 实测 16041 升一级后变 16042，即末位就是星级。
-   * 末位不在 1~5 时返回 0，表示无法识别，调用方退回“交给服务端判定”的老逻辑。
-   */
-  const artifactStarOf = (itemId) => {
-    const star = Number(String(itemId).slice(-1));
-    return star >= 1 && star <= ARTIFACT_MAX_STAR ? star : 0;
-  };
-
-  const batchArtifactUpgrade = async () => {
-    if (selectedTokens.value.length === 0) return;
-
-    isRunning.value = true;
-    shouldStop.value = false;
-
-    selectedTokens.value.forEach((id) => {
-      tokenStatus.value[id] = "waiting";
     });
 
-    const runAccount = async (tokenId) => {
-      if (shouldStop.value) return;
-
-      tokenStatus.value[tokenId] = "running";
-      const token = tokens.value.find((t) => t.id === tokenId);
-      let ownsSlot = false;
-
-      try {
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `=== 开始鱼灵升星: ${token.name} ===`,
-          type: "info",
-        });
-
-        await ensureConnection(tokenId, 2, (owned) => {
-          ownsSlot = owned;
-        });
-
-        const fetchRole = async () => {
-          const res = await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "role_getroleinfo",
-            {},
-            8000,
-          );
-          return getResponseRole(res);
-        };
-
-        /** 收集全部「已装备鱼灵」的武将
-         *  星级一律取 itemId 末位（实测可靠），不用 artifactBooks 的 claimedStar
-         *  —— claimedStar 是图鉴领取等级，与当前星级可能不一致。 */
-        const collectTargets = (role) => {
-          const items = role?.items || {};
-          const list = [];
-          for (const [heroId, hero] of Object.entries(role?.heroes || {})) {
-            const itemId = hero?.artifactId;
-            if (!itemId || itemId <= 0) continue;
-            list.push({
-              heroId: Number(heroId),
-              itemId,
-              star: artifactStarOf(itemId),
-              quantity: items[String(itemId)]?.quantity ?? 0,
-              cost: upgradeCostOf(itemId),
-            });
-          }
-          return list;
-        };
-
-        let role = await fetchRole();
-        if (!role?.heroes) {
-          throw new Error("未能获取角色数据");
-        }
-
-        const targets = collectTargets(role);
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 装备中鱼灵: ${targets.length} 个`,
-          type: "info",
-        });
-
-        let upgradedCount = 0;
-        let blockedCount = 0;
-        const actionDelay = Math.max(
-          Number(delayConfig.action) || 0,
-          ARTIFACT_MIN_DELAY,
-        );
-
-        // 库存池：itemId -> 剩余可用本体数。
-        // 多个武将可能装备了同 itemId 的鱼灵，它们共用同一批材料，
-        // 若各自按完整库存计算会重复消耗，第二个武将必然撞上 400000。
-        const stockPool = new Map();
-
-        for (const target of targets) {
-          if (shouldStop.value) break;
-
-          const poolKey = String(target.itemId);
-          if (!stockPool.has(poolKey)) {
-            stockPool.set(poolKey, target.quantity);
-          }
-
-          // 满星（末位 5）不可能再升，直接跳过，省掉那次必然 400160 的请求
-          const star = artifactStarOf(target.itemId);
-          if (star === ARTIFACT_MAX_STAR) continue;
-
-          // 库存不够就直接跳过，不白发一次必然失败的请求
-          let remaining = stockPool.get(poolKey);
-          if (remaining < target.cost) continue;
-
-          // 末位可识别时按星级收敛循环次数（1星最多升4级，4星最多升1级），
-          // 避免升到满星后还多打一次必然 400160 的请求。
-          const maxSteps =
-            star > 0 ? ARTIFACT_MAX_STAR - star : ARTIFACT_MAX_STAR - 1;
-
-          // itemId 会被服务端忽略，只需 heroId；
-          // 也不必每升一级就重拉 role 去更新 itemId，省掉一半请求量。
-          for (let step = 0; step < maxSteps; step++) {
-            if (shouldStop.value) break;
-            if (remaining < target.cost) break;
-
-            try {
-              await sendStarCmdWithRetry(
-                tokenId,
-                "artifact_upgradestar",
-                { heroId: target.heroId },
-                `${token.name} 武将${target.heroId}`,
-              );
-
-              upgradedCount++;
-              remaining -= target.cost;
-              stockPool.set(poolKey, remaining);
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 武将${target.heroId} 鱼灵升星成功（剩余本体${remaining}）`,
-                type: "success",
-              });
-            } catch (err) {
-              // 材料不足 / 已满星 / 未装备属于正常终止：静默跳过，只在异常时提示
-              const stop = describeStarStop(err);
-              if (!stop.expected) {
-                blockedCount++;
-                addLog({
-                  time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 武将${target.heroId} 鱼灵升星异常（${stop.reason}）`,
-                  type: "warning",
-                });
-              }
-              break;
-            }
-
-            await new Promise((r) => setTimeout(r, actionDelay));
-          }
-
-          await new Promise((r) => setTimeout(r, actionDelay));
-        }
-
-        // ===== 阶段 B：仓库（未装备）鱼灵 =====
-        // 协议只认 heroId，库存鱼灵必须先临时装备到空槽武将才能升星，
-        // 升完立即 artifact_unload 卸下还原，不影响武将原有装备。
-        role = await fetchRole();
-
-        /** 判定某个 itemId 是否为鱼灵：其前 4 位能在 artifactBooks 中找到 */
-        const bookKeys = new Set(Object.keys(role?.artifactBooks || {}));
-        const isArtifactItem = (id) => {
-          const s = String(id);
-          return s.length === 5 && bookKeys.has(s.slice(0, 4));
-        };
-
-        // 已被武将装备的鱼灵（阶段 A 已经处理过）
-        const equippedIds = new Set(
-          Object.values(role?.heroes || {})
-            .map((h) => h?.artifactId)
-            .filter((id) => id > 0)
-            .map((id) => String(id)),
-        );
-
-        // 可升星的库存鱼灵：itemId 末位是星级，1~4 才可升
-        const stockCandidates = [];
-        for (const [idStr, item] of Object.entries(role?.items || {})) {
-          const quantity = item?.quantity ?? 0;
-          if (quantity <= 0) continue;
-          if (equippedIds.has(idStr)) continue;
-          if (!isArtifactItem(idStr)) continue;
-
-          const itemId = Number(idStr);
-          const star = artifactStarOf(itemId);
-          if (star < 1 || star >= ARTIFACT_MAX_STAR) continue;
-
-          const cost = upgradeCostOf(itemId);
-          // 装备本身要占用 1 个本体，所以至少需要 cost + 1 才值得装备
-          if (quantity < cost + 1) continue;
-          stockCandidates.push({ itemId, star, quantity, cost });
-        }
-
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 仓库可升星鱼灵: ${stockCandidates.length} 个`,
-          type: "info",
-        });
-
-        // 只找一次空槽武将，整个仓库阶段复用：
-        // 每个鱼灵处理完都会 artifact_unload，槽位随即释放。
-        let holderHeroId = 0;
-        {
-          const emptyEntry = Object.entries(role?.heroes || {}).find(
-            ([, h]) => !h?.artifactId || h.artifactId <= 0,
-          );
-          if (emptyEntry) holderHeroId = Number(emptyEntry[0]);
-        }
-        if (!holderHeroId) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${token.name} 没有空闲武将可临时装备，跳过仓库鱼灵`,
-            type: "warning",
-          });
-        }
-
-        for (const candidate of stockCandidates) {
-          if (shouldStop.value || !holderHeroId) break;
-
-          // 装备会先占用 1 个本体，剩下的才是可消耗材料
-          let remaining = candidate.quantity - 1;
-          let equipped = false;
-          try {
-            await sendStarCmdWithRetry(
-              tokenId,
-              "artifact_load",
-              { heroId: holderHeroId, itemId: candidate.itemId, pearlId: 0 },
-              `${token.name} 装备鱼灵${candidate.itemId}`,
-            );
-            equipped = true;
-
-            // 按候选星级收敛循环次数：3星最多再升2级，4星最多再升1级，
-            // 不会升到满星后还多打一次必然 400160 的请求。
-            const maxSteps = ARTIFACT_MAX_STAR - candidate.star;
-            for (let step = 0; step < maxSteps; step++) {
-              if (shouldStop.value) break;
-              if (remaining < candidate.cost) break;
-
-              await sendStarCmdWithRetry(
-                tokenId,
-                "artifact_upgradestar",
-                { heroId: holderHeroId },
-                `${token.name} 仓库鱼灵${candidate.itemId}`,
-              );
-
-              upgradedCount++;
-              remaining -= candidate.cost;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 仓库鱼灵${candidate.itemId} 升星成功（临时装备于武将${holderHeroId}，剩余本体${remaining}）`,
-                type: "success",
-              });
-
-              await new Promise((r) => setTimeout(r, actionDelay));
-            }
-          } catch (err) {
-            // 材料不足等业务拒绝：静默跳过，只在异常时提示
-            const stop = describeStarStop(err);
-            if (!stop.expected) {
-              blockedCount++;
-              addLog({
-                time: new Date().toLocaleTimeString(),
-                message: `${token.name} 仓库鱼灵${candidate.itemId} 升星异常（${stop.reason}）`,
-                type: "warning",
-              });
-            }
-          } finally {
-            // 无论成功失败都必须卸下，避免鱼灵遗留在武将身上
-            if (equipped) {
-              try {
-                await sendStarCmdWithRetry(
-                  tokenId,
-                  "artifact_unload",
-                  { heroId: holderHeroId },
-                  `${token.name} 卸下鱼灵${candidate.itemId}`,
-                );
-              } catch (err) {
-                addLog({
-                  time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 武将${holderHeroId} 鱼灵卸下失败，请手动检查`,
-                  type: "error",
-                });
-                // 槽位可能已被占用，停止后续以免继续往同一武将上塞
-                holderHeroId = 0;
-              }
-              await new Promise((r) => setTimeout(r, actionDelay));
-            }
-          }
-        }
-
-        tokenStatus.value[tokenId] = "completed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} === 鱼灵升星完成：成功 ${upgradedCount} 次${
-            blockedCount > 0 ? `，${blockedCount} 个异常` : ""
-          } ===`,
-          type: upgradedCount > 0 ? "success" : "warning",
-        });
-      } catch (error) {
-        console.error(error);
-        tokenStatus.value[tokenId] = "failed";
-        addLog({
-          time: new Date().toLocaleTimeString(),
-          message: `${token.name} 鱼灵升星失败: ${error.message}`,
-          type: "error",
-        });
-      } finally {
-        if (ownsSlot) {
-          try {
-            tokenStore.closeWebSocketConnection(tokenId);
-          } finally {
-            releaseConnectionSlot();
-          }
-        }
-      }
-    };
-
-    /**
-     * 账号之间**串行**：一个账号跑完再跑下一个。
-     * 并发模型曾是「账号并行、账号内靠固定间隔控速」，全局请求速率会随勾选数线性放大，
-     * 服务端按来源限频（400340/200400）就把后面的账号全挡了——这正是「勾多个号只有第一个
-     * 真在跑」的根因。串行之后全局压力恒等于单账号，而单账号本来就能正常出结果。
-     */
-    for (const tokenId of [...selectedTokens.value]) {
-      if (shouldStop.value) break;
-      await runAccount(tokenId);
-    }
+    await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
-    message.success("批量鱼灵升星结束");
+    message.success("批量英雄升星结束");
   };
 
   /**
@@ -941,22 +303,11 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    /**
-     * 单账号执行体。
-     *
-     * 与原版唯一差别：账号之间改为**串行**调度（见函数末尾的 for 循环）。
-     * 原版是 `map` + `Promise.all` 并发，全局请求速率随勾选账号数线性放大，
-     * 服务端按来源限频（400340/400312/200400「操作太快」），后面的账号一上来就被挡，
-     * 于是出现「提示成功、但部分账号实际没跑」。串行之后全局压力恒等于单账号，
-     * 而单账号本来就是能正常出结果的。账号内部的节奏、判定、提示一律保持原样。
-     */
-    const runAccount = async (tokenId) => {
-      if (shouldStop.value) return false;
+    const taskPromises = selectedTokens.value.map(async (tokenId) => {
+      if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
-      /** 本账号是否因限频提前中止（由外层决定要不要在末尾补跑） */
-      let rateAborted = false;
 
       try {
         addLog({
@@ -967,52 +318,23 @@ export function createTasksItem(deps) {
 
         await ensureConnection(tokenId);
 
-        /**
-         * 诊断计数（**只写日志，不改变任何请求与判定**）。
-         *
-         * 为什么要它：`sendMessageWithPromise` 在服务端成功时 resolve 的是响应体，
-         * 而 `book_upgrade` 成功时响应体是空对象，里面没有 code 字段；失败时则是
-         * reject 一个带「服务器错误: 600010 - …」的 Error。原版代码两种情况都在
-         * `catch { break; }` 里静默处理，日志上一个字都不留——于是「这个号没升星」
-         * 到底是没发请求、被服务端拒绝、还是升了没记录，根本分不出来。
-         *
-         * 这里把每次尝试的结果归到三类：
-         *   - 具体错误码（如 600010 / 400340）：服务端明确拒绝；
-         *   - `已受理`：请求 resolve 了（服务端 code=0），只是客户端判定为「失败」
-         *     （响应体没有 code，见上），实际多半已经升上去了；
-         *   - 未出现在统计里：压根没发出请求（连接/调度问题）。
-         */
-        let sentCount = 0;
-        const resultTally = new Map();
-        /** 被服务端受理（实际升星成功）的武将ID，用于反推「可升星状态」的判据 */
-        const acceptedIds = [];
-
-        /**
-         * 限频处理：**不退避重试，直接放弃本账号剩余武将，切到下一个账号**。
-         *
-         * 依据：真机实测两个账号串行、各发 63 次（约 100ms/次）时，先跑的账号 0 次限频，
-         * 后跑的账号会被同一来源 IP 的累计限流打回（400340）。原版遇错就静默 `break`
-         * 跳过该武将，等于永久漏升；现在一旦触发限频就明确告知并结束本账号，
-         * 把时间让给下一个账号，避免在同一段限流窗口里反复摩擦。
-         * 被中止的账号由外层在全部账号跑完后**补跑一轮**（见 `deferredTokens`）。
-         */
-
         for (const heroId of heroIds) {
-          if (shouldStop.value || rateAborted) break;
+          if (shouldStop.value) break;
 
           // 每个英雄尝试最多10次图鉴升星（只要成功就继续，失败则跳过该英雄）
           for (let i = 1; i <= 10; i++) {
             if (shouldStop.value) break;
 
             try {
-              sentCount += 1;
               const res = await tokenStore.sendMessageWithPromise(
                 tokenId,
                 "book_upgrade",
                 { heroId },
                 5000,
               );
-              const ok = isCmdSuccess(res);
+              const ok =
+                res &&
+                (res.code === 0 || res.success === true || res.result === 0);
 
               if (ok) {
                 addLog({
@@ -1026,21 +348,7 @@ export function createTasksItem(deps) {
                 throw new Error("图鉴升星失败");
               }
             } catch (err) {
-              const msg = String(err?.message || "");
-              const codeHit = msg.match(/\b\d{5,6}\b/);
-              const tallyKey = codeHit ? codeHit[0] : "已受理";
-              if (!codeHit) acceptedIds.push(heroId);
-              resultTally.set(tallyKey, (resultTally.get(tallyKey) || 0) + 1);
-
-              /** 限频：不重试，直接收尾本账号，交给下一个账号 */
-              if (isRateLimitError(err)) {
-                rateAborted = true;
-                addLog({
-                  time: new Date().toLocaleTimeString(),
-                  message: `${token.name} 触发限频（操作太快），停止本账号剩余武将，切换到下一个账号`,
-                  type: "warning",
-                });
-              }
+              // 失败则停止当前英雄的图鉴升星尝试
               break;
             }
             await new Promise((r) => setTimeout(r, delayConfig.action));
@@ -1048,26 +356,10 @@ export function createTasksItem(deps) {
         }
 
         tokenStatus.value[tokenId] = "completed";
-        const tallyText = [...resultTally.entries()]
-          .map(([key, count]) => {
-            // 把「已受理」的武将ID列出来，便于对照游戏确认这些条目为什么能升
-            if (key !== "已受理" || acceptedIds.length === 0) {
-              return `${key}×${count}`;
-            }
-            const shown = acceptedIds.slice(0, 12).join(",");
-            const more =
-              acceptedIds.length > 12 ? `…共${acceptedIds.length}个` : "";
-            return `${key}×${count}（英雄${shown}${more}）`;
-          })
-          .join("，");
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: rateAborted
-            ? `${token.name} === 图鉴升星因限频提前结束：发出 ${sentCount} 次${tallyText ? `（${tallyText}）` : ""}，剩余武将未处理 ===`
-            : sentCount === 0
-              ? `${token.name} === 图鉴升星完成：一次请求都没发出（连接或调度异常，请查上方日志） ===`
-              : `${token.name} === 图鉴升星完成：发出 ${sentCount} 次${tallyText ? `（${tallyText}）` : ""} ===`,
-          type: rateAborted || sentCount === 0 ? "warning" : "success",
+          message: `${token.name} === 图鉴升星完成 ===`,
+          type: "success",
         });
       } catch (error) {
         console.error(error);
@@ -1081,69 +373,9 @@ export function createTasksItem(deps) {
         tokenStore.closeWebSocketConnection(tokenId);
         releaseConnectionSlot();
       }
+    });
 
-      // 交给外层：true 表示因限频中止，需要在全部账号跑完后补跑
-      return rateAborted;
-    };
-
-    /**
-     * 串行执行：一个账号跑完再跑下一个。
-     *
-     * 账号之间加一段**较长的冷却**：真机日志实测，限频是被标记在**具体账号**上的
-     * （同一服里后跑的另一个号完全正常），而不是 IP 级；被标记的号在 5 秒内仍处于冷却，
-     * 且历史上有的号要几分钟才恢复。所以切换间隔取 30 秒：
-     *   - 换号时给被标记的号留出恢复时间，避免下一个号也白白撞上；
-     *   - 补跑同样复用这段间隔（见下方 `deferredTokens`）。
-     * 想调快/调慢改这里即可，或用 `delayConfig.accountCooldown` 覆盖（单测置 0）。
-     */
-    const accountCooldownMs = Number.isFinite(
-      Number(delayConfig?.accountCooldown),
-    )
-      ? Number(delayConfig.accountCooldown)
-      : 30000;
-    let isFirstAccount = true;
-    /** 因限频被中止的账号，全部账号跑完后补跑一轮 */
-    const deferredTokens = [];
-    for (const tokenId of [...selectedTokens.value]) {
-      if (shouldStop.value) break;
-      if (!isFirstAccount && accountCooldownMs > 0) {
-        await new Promise((r) => setTimeout(r, accountCooldownMs));
-        if (shouldStop.value) break;
-      }
-      isFirstAccount = false;
-      if (await runAccount(tokenId)) deferredTokens.push(tokenId);
-    }
-
-    /**
-     * 补跑：限频被中止的账号在第一轮往往只跑到一半，等所有账号都跑完后
-     * 限流窗口已经滑出，此时再补一轮基本能跑完（已升过的会返回 600010，无害）。
-     */
-    if (deferredTokens.length > 0 && !shouldStop.value) {
-      const names = deferredTokens
-        .map((id) => tokens.value.find((t) => t.id === id)?.name || id)
-        .join("、");
-      addLog({
-        time: new Date().toLocaleTimeString(),
-        message: `以下账号因限频中止，将在最后补跑：${names}`,
-        type: "info",
-      });
-
-      for (const tokenId of deferredTokens) {
-        if (shouldStop.value) break;
-        if (accountCooldownMs > 0) {
-          await new Promise((r) => setTimeout(r, accountCooldownMs));
-          if (shouldStop.value) break;
-        }
-        const abortedAgain = await runAccount(tokenId);
-        if (abortedAgain) {
-          addLog({
-            time: new Date().toLocaleTimeString(),
-            message: `${tokens.value.find((t) => t.id === tokenId)?.name || tokenId} 补跑仍被限频，本轮放弃，可稍后单独再跑`,
-            type: "warning",
-          });
-        }
-      }
-    }
+    await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
     message.success("批量图鉴升星结束");
@@ -1162,16 +394,7 @@ export function createTasksItem(deps) {
       tokenStatus.value[id] = "waiting";
     });
 
-    /**
-     * 单账号执行体。
-     *
-     * 与原版唯一差别：账号之间改为**串行**调度（见函数末尾的 for 循环）。
-     * 原版是 `map` + `Promise.all` 并发，全局请求速率随勾选账号数线性放大，
-     * 服务端按来源限频（400340/400312/200400「操作太快」），后面的账号一上来就被挡，
-     * 于是出现「提示成功、但部分账号实际没跑」。串行之后全局压力恒等于单账号，
-     * 而单账号本来就是能正常出结果的。账号内部的节奏、判定、提示一律保持原样。
-     */
-    const runAccount = async (tokenId) => {
+    const taskPromises = selectedTokens.value.map(async (tokenId) => {
       if (shouldStop.value) return;
 
       tokenStatus.value[tokenId] = "running";
@@ -1195,7 +418,9 @@ export function createTasksItem(deps) {
               {},
               5000,
             );
-            const ok = isCmdSuccess(res);
+            const ok =
+              res &&
+              (res.code === 0 || res.success === true || res.result === 0);
 
             if (ok) {
               addLog({
@@ -1232,13 +457,9 @@ export function createTasksItem(deps) {
         tokenStore.closeWebSocketConnection(tokenId);
         releaseConnectionSlot();
       }
-    };
+    });
 
-    // 串行执行：一个账号跑完再跑下一个（并发会被服务端按来源限频）
-    for (const tokenId of [...selectedTokens.value]) {
-      if (shouldStop.value) break;
-      await runAccount(tokenId);
-    }
+    await Promise.all(taskPromises);
     isRunning.value = false;
     currentRunningTokenId.value = null;
     message.success("批量领取图鉴奖励结束");
@@ -1402,63 +623,78 @@ export function createTasksItem(deps) {
           }
 
           // Check and claim point rewards (Moved out of loop to ensure execution)
-          // 俱乐部/个人任务进度奖励档位由服务端配置决定（当前最高 35 分档），
-          // 这里不再写死上限，而是循环领取直到积分全部领完或服务端不再推进
           try {
-            const claimGroupProgress = async (group, label) => {
-              let lastClaimed = -1;
-              // 每次最多领取若干档，防止服务端异常导致死循环
-              for (let i = 0; i < 10; i++) {
-                const res = await tokenStore.sendMessageWithPromise(
-                  tokenId,
-                  "legion_getpayloadtask",
-                  {},
-                  5000,
-                );
-                const payloadTask = res?.payloadTask || res?.data?.payloadTask;
-                if (!payloadTask) return;
+            const progressMapres = await tokenStore.sendMessageWithPromise(
+              tokenId,
+              "legion_getpayloadtask",
+              {},
+              5000,
+            );
 
-                const point =
-                  (group === 1 ? payloadTask.legionPoint : payloadTask.selfPoint) || 0;
-                const progressMap = payloadTask.progressMap || {};
-                const claimed = Number(
-                  progressMap[group] ?? progressMap[String(group)] ?? 0,
-                );
+            if (progressMapres && progressMapres.payloadTask) {
+              const legionPoint = progressMapres.payloadTask.legionPoint || 0;
+              const selfPoint = progressMapres.payloadTask.selfPoint || 0;
+              // progressMap key might be string or number, handle both safely
+              const progressMap = progressMapres.payloadTask.progressMap || {};
+              const taskGroupprogressMap =
+                progressMap[1] || progressMap["1"] || 0;
+              const selfPointprogressMap =
+                progressMap[2] || progressMap["2"] || 0;
 
-                // 积分已全部领取
-                if (point <= claimed) return;
-                // 上一次领取后服务端进度没有推进，避免重复请求
-                if (claimed === lastClaimed) return;
-                lastClaimed = claimed;
-
+              // Club Rewards - Claim all if progress is greater than claimed progress
+              if (
+                legionPoint > taskGroupprogressMap &&
+                taskGroupprogressMap < 25
+              ) {
                 try {
                   await tokenStore.sendMessageWithPromise(
                     tokenId,
                     "legion_claimpayloadtaskprogress",
-                    { taskGroup: group },
+                    { taskGroup: 1 },
                     5000,
                   );
                   addLog({
                     time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取${label}任务奖励 (当前积分: ${point}, 已领取进度: ${claimed})`,
+                    message: `${token.name} 领取俱乐部任务奖励 (当前积分: ${legionPoint})`,
                     type: "success",
                   });
                   await new Promise((r) => setTimeout(r, 1000));
                 } catch (e) {
                   addLog({
                     time: new Date().toLocaleTimeString(),
-                    message: `${token.name} 领取${label}任务奖励失败: ${e.message}`,
+                    message: `${token.name} 领取俱乐部任务奖励失败: ${e.message}`,
                     type: "error",
                   });
-                  return;
                 }
               }
-            };
 
-            // 俱乐部任务进度奖励（taskGroup: 1）
-            await claimGroupProgress(1, "俱乐部");
-            // 个人任务进度奖励（taskGroup: 2）
-            await claimGroupProgress(2, "个人");
+              // Personal Rewards - Claim all if progress is greater than claimed progress
+              if (
+                selfPoint > selfPointprogressMap &&
+                selfPointprogressMap < 25
+              ) {
+                try {
+                  await tokenStore.sendMessageWithPromise(
+                    tokenId,
+                    "legion_claimpayloadtaskprogress",
+                    { taskGroup: 2 },
+                    5000,
+                  );
+                  addLog({
+                    time: new Date().toLocaleTimeString(),
+                    message: `${token.name} 领取个人任务奖励 (当前积分: ${selfPoint})`,
+                    type: "success",
+                  });
+                  await new Promise((r) => setTimeout(r, 1000));
+                } catch (e) {
+                  addLog({
+                    time: new Date().toLocaleTimeString(),
+                    message: `${token.name} 领取个人任务奖励失败: ${e.message}`,
+                    type: "error",
+                  });
+                }
+              }
+            }
           } catch (err) {
             console.error("领取蟠桃园积分奖励异常:", err);
             addLog({
@@ -2404,7 +1640,6 @@ export function createTasksItem(deps) {
     batchFish,
     batchRecruit,
     batchHeroUpgrade,
-    batchArtifactUpgrade,
     batchBookUpgrade,
     batchClaimStarRewards,
     batchClaimPeachTasks,

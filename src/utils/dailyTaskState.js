@@ -149,47 +149,6 @@ export async function fillHangUpTime({
   return { sent: before.remaining, ...after };
 }
 
-const CONFIG_CDN = "https://xxz-xyzw-res.hortorgames.com";
-
-/**
- * 临时锁版本开关：填一个 CDN 上已发布的版本号（如 "da6870e190"）可完全跳过
- * 服务端的版本号；保持 null 则跟随服务端，并在其目录 404 时自动回退。
- */
-const FORCE_CONFIG_VERSION = null;
-
-/**
- * Fetch the official config bundle for a server-reported version.
- * When the server's version directory is not published on the CDN yet, fall
- * back once to the version advertised by `data/version.json`.
- * @param {Function} fetchConfig Fetch implementation.
- * @param {string} version Server-reported or forced data bundle version.
- * @returns {Promise<object>} Raw configuration JSON.
- * @throws {Error} With the HTTP status and URL so failures stay diagnosable.
- */
-async function fetchOfficialConfig(fetchConfig, version) {
-  const read = (url, ms) =>
-    fetchConfig(url, { signal: AbortSignal.timeout(ms) });
-  let url = `${CONFIG_CDN}/data/${version}/config.json`;
-  let response = await read(url, 30000);
-  if (response.status === 404) {
-    const versionResponse = await read(`${CONFIG_CDN}/data/version.json`, 15000);
-    if (versionResponse.ok) {
-      const published = (await versionResponse.json())?.version;
-      if (
-        typeof published === "string" &&
-        /^[\w-]+$/.test(published) &&
-        published !== version
-      ) {
-        url = `${CONFIG_CDN}/data/${published}/config.json`;
-        response = await read(url, 30000);
-      }
-    }
-  }
-  if (!response.ok)
-    throw new Error(`官方任务配置读取失败 HTTP ${response.status} ${url}`);
-  return response.json();
-}
-
 /**
  * Load task targets using the version published by the official CDN.
  * Only immutable configuration is cached; role progress is never cached here.
@@ -203,20 +162,6 @@ export async function loadDailyTaskConfig(
   tokenId,
   fetchConfig = globalThis.fetch,
 ) {
-<<<<<<< HEAD
-  let version = FORCE_CONFIG_VERSION;
-  if (!version) {
-    const response = await tokenStore.sendMessageWithPromise(
-      tokenId,
-      "system_getdatabundlever",
-      {},
-      15000,
-    );
-    version = response?.dataBundleVer;
-  }
-  if (typeof version !== "string" || !/^[\w-]+$/.test(version))
-    throw new Error(`服务器未提供有效的任务配置版本: ${String(version)}`);
-=======
   // 版本号必须取自 CDN 的 version.json，而不是 WebSocket 的
   // system_getdatabundlever (dataBundleVer)：两者不在同一命名空间，
   // dataBundleVer 对应的数据包不以 data/<ver>/config.json 形式发布。
@@ -229,10 +174,14 @@ export async function loadDailyTaskConfig(
   const version = versionInfo?.version;
   if (typeof version !== "string" || !/^[\w-]+$/.test(version))
     throw new Error("官方未提供有效的任务配置版本");
->>>>>>> 9d6e271a9f7a35e382add59c05c4961b8efeeb7d
   if (!configsByVersion.has(version)) {
     const loading = (async () => {
-      const config = await fetchOfficialConfig(fetchConfig, version);
+      const response = await fetchConfig(
+        `https://xxz-xyzw-res.hortorgames.com/data/${version}/config.json`,
+        { signal: AbortSignal.timeout(30000) },
+      );
+      if (!response.ok) throw new Error("官方任务配置读取失败");
+      const config = await response.json();
       return validateDailyTaskConfig(config);
     })();
     configsByVersion.set(version, loading);

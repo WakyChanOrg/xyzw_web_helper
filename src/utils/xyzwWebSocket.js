@@ -19,16 +19,11 @@ const errorCodeMap = {
   3300060: "扫荡条件不满足",
   1300050: "请修改您的采购次数",
   200020: "出了点小问题，请尝试重启游戏解决～",
-  20002: "参数缺失或武将状态不符合条件",
-  600010: "图鉴条件不满足（材料/点数不足）",
-  600020: "图鉴暂无可领取的奖励",
   200160: "模块未开启",
   7500140: "请先输入密码",
   7500100: "密码输入错误",
   7500120: "密码输入错误次数已达上限",
   200400: "操作太快，请稍后再试",
-  400312: "操作太快，请稍后再试",
-  400340: "操作太快，请稍后再试",
   200760: "您当前看到的界面已发生变化，请重新登录",
   2300190: "今天已经签到过了",
   2300370: "俱乐部商品购买数量超出上限",
@@ -297,10 +292,6 @@ export function registerDefaultCommands(reg) {
     // 钓鱼
     .register("artifact_lottery", { lotteryNumber: 1, newFree: true, type: 1 })
     .register("artifact_exchange")
-
-    // 鱼灵升星：body 必须是 { heroId, itemId }，
-    // itemId 取该武将 heroes[heroId].artifactId，缺任一字段服务端均返回 400080
-    .register("artifact_upgradestar")
 
     // 灯神相关
     .register("genie_sweep", { genieId: 1 })
@@ -1175,17 +1166,9 @@ export class XyzwWebSocketClient {
         const errorDesc =
           errorCodeMap[packet.code] || packet.hint || "未知错误";
 
-        /**
-         * 把失败响应体一起挂到 error 上。
-         * 业务拒绝（如 600010「图鉴条件不满足」）时，服务端往往在 body 里带回
-         * 「还差多少 / 有多少」这类字段——之前直接丢掉，调用方只能看到一个错误码，
-         * 想做「先判断数量再发请求」也无从下手。挂上来后调用方按需读取，不影响原有逻辑。
-         */
-        const error = new Error(`服务器错误: ${packet.code} - ${errorDesc}`);
-        error.code = packet.code;
-        error.hint = packet.hint;
-        error.payload = responseBody;
-        promiseData.reject(error);
+        promiseData.reject(
+          new Error(`服务器错误: ${packet.code} - ${errorDesc}`),
+        );
       }
       return;
     }
@@ -1290,7 +1273,6 @@ export class XyzwWebSocketClient {
       hero_heroupgradestarresp: "hero_heroupgradestar",
       hero_heroupgradelevelresp: "hero_heroupgradelevel",
       hero_heroupgradeorderresp: "hero_heroupgradeorder",
-      artifact_upgradestarresp: "artifact_upgradestar",
       book_upgraderesp: "book_upgrade",
       book_claimpointrewardresp: "book_claimpointreward",
       // 军团信息

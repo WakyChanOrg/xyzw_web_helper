@@ -634,13 +634,6 @@
                 </n-button>
                 <n-button
                   size="small"
-                  @click="batchArtifactUpgrade"
-                  :disabled="isRunning || selectedTokens.length === 0"
-                >
-                  一键鱼灵升星
-                </n-button>
-                <n-button
-                  size="small"
                   @click="batchBookUpgrade"
                   :disabled="isRunning || selectedTokens.length === 0"
                 >
@@ -662,10 +655,10 @@
                 </n-button>
                 <n-button
                   size="small"
-                  @click="legionStoreBuyWhiteJade"
+                  @click="legionStoreBuySkinCoins"
                   :disabled="isRunning || selectedTokens.length === 0"
                 >
-                  一键购买俱乐部白玉
+                  一键购买俱乐部5皮肤币
                 </n-button>
               </n-space>
             </n-tab-pane>
@@ -3232,11 +3225,16 @@ const getCurrentActivityWeek = computed(() => {
 });
 
 const isWeirdTowerActivityOpen = computed(() => {
-  // 活动周以「周五 12:00 为起点」按 21 天取模计算，边界已经由
-  // getCurrentActivityWeek 精确表达，不能再叠加"周五必须 12 点后"的判断：
-  // 黑市周的开放区间是 周五 12:00 → 下周五 12:00，周五 00:00~12:00 仍属于
-  // 上一个黑市周的最后半天，加这个判断会把每周最后 12 小时误判为关闭。
-  return getCurrentActivityWeek.value === "黑市周";
+  if (getCurrentActivityWeek.value !== "黑市周") return false;
+
+  const now = new Date();
+  const day = now.getDay();
+  const hour = now.getHours();
+  // 如果是周五，必须在12点之后
+  if (day === 5) {
+    return hour >= 12;
+  }
+  return true;
 });
 
 // 只在打开月度标签时读取赛程，复用日常任务的 CDN 配置缓存。
@@ -3264,51 +3262,6 @@ watch([activeBatchTab, warGuessDay], async ([tab], _, onCleanup) => {
     if (!cancelled)
       warGuessScheduleStatus.value = "读取赛程失败，请重新打开月度标签重试";
   }
-<<<<<<< HEAD
-
-  // 第四个周日 = 第一个周日 + 21天
-  return new Date(year, month, firstSundayDate + 21);
-};
-
-const isWarGuessActivityOpen = computed(() => {
-  const now = new Date();
-
-  // 手动修正：2026年3月1日、2026年11月29日开放
-  if (
-    (now.getFullYear() === 2026 &&
-      now.getMonth() === 2 &&
-      now.getDate() === 1) ||
-    (now.getFullYear() === 2026 &&
-      now.getMonth() === 10 &&
-      now.getDate() === 29)
-  ) {
-    const hour = now.getHours();
-    const minute = now.getMinutes();
-    if (hour < 19 || (hour === 19 && minute <= 55)) return true;
-  }
-
-  const fourthSunday = getFourthSundayOfMonth();
-
-  // 检查是否是今天
-  if (now.getDate() !== fourthSunday.getDate()) return false;
-
-  // 检查时间 00:00 - 19:55
-  const hour = now.getHours();
-  const minute = now.getMinutes();
-  if (hour > 19 || (hour === 19 && minute > 55)) return false;
-
-  return true;
-});
-
-const warGuessActivityTip = computed(() => {
-  if (isWarGuessActivityOpen.value) return "";
-
-  const fourthSunday = getFourthSundayOfMonth();
-  const month = fourthSunday.getMonth() + 1;
-  const date = fourthSunday.getDate();
-  return `月赛助威仅在每月第四个周日 (${month}月${date}日) 00:00-19:55 开放`;
-=======
->>>>>>> 9d6e271a9f7a35e382add59c05c4961b8efeeb7d
 });
 const warGuessWindow = computed(() =>
   getWarGuessWindow(warGuessDates.value, warGuessNow.value),
@@ -3859,12 +3812,7 @@ const taskGroupDefinitions = [
       "batchFish",
       "batchRecruit",
       "batchRedeemCodes",
-      "batchHeroUpgrade",
-      "batchBookUpgrade",
-      "batchClaimStarRewards",
-      "batchArtifactUpgrade",
       "legion_storebuygoods",
-      "legionStoreBuyWhiteJade",
     ],
   },
   {
@@ -4746,15 +4694,6 @@ function getScheduledTask(taskName) {
     batchFish,
     batchRecruit,
     batchRedeemCodes,
-<<<<<<< HEAD
-    batchHeroUpgrade,
-    batchBookUpgrade,
-    batchClaimStarRewards,
-    batchArtifactUpgrade,
-    batchbaoku13,
-    batchbaoku45,
-=======
->>>>>>> 9d6e271a9f7a35e382add59c05c4961b8efeeb7d
     batchmengjing,
     batchclubsign,
     batchCampChallenge,
@@ -4767,7 +4706,6 @@ function getScheduledTask(taskName) {
     batchClaimFreeEnergy,
     skinChallenge,
     legion_storebuygoods,
-    legionStoreBuyWhiteJade,
     store_syncpurchaseconfig,
     store_purchase,
     collection_claimfreereward,
@@ -6211,7 +6149,6 @@ const {
   batchRecruit,
   batchRedeemCodes,
   batchHeroUpgrade,
-  batchArtifactUpgrade,
   batchBookUpgrade,
   batchClaimStarRewards,
   batchClaimPeachTasks,
@@ -6227,7 +6164,7 @@ const { batcharenafight, batchTopUpFish, batchTopUpArena } = tasksArena;
 const tasksStore = createTasksStore(createTaskDeps());
 const {
   legion_storebuygoods,
-  legionStoreBuyWhiteJade,
+  legionStoreBuySkinCoins,
   store_syncpurchaseconfig,
   store_purchase,
   collection_claimfreereward,

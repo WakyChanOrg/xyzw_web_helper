@@ -82,15 +82,6 @@ export const availableTasks = [
   { label: "批量钓鱼", value: "batchFish" },
   { label: "批量招募", value: "batchRecruit" },
   { label: "一键使用兑换码", value: "batchRedeemCodes" },
-<<<<<<< HEAD
-  { label: "一键英雄升星", value: "batchHeroUpgrade" },
-  { label: "一键图鉴升星", value: "batchBookUpgrade" },
-  { label: "一键领取图鉴奖励", value: "batchClaimStarRewards" },
-  { label: "一键鱼灵升星", value: "batchArtifactUpgrade" },
-  { label: "一键宝库前3层", value: "batchbaoku13" },
-  { label: "一键宝库4,5层", value: "batchbaoku45" },
-=======
->>>>>>> 9d6e271a9f7a35e382add59c05c4961b8efeeb7d
   { label: "一键梦境", value: "batchmengjing" },
   { label: "一键俱乐部签到", value: "batchclubsign" },
   { label: "营地挑战", value: "batchCampChallenge" },
@@ -103,7 +94,6 @@ export const availableTasks = [
   { label: "一键领取怪异塔免费道具", value: "batchClaimFreeEnergy" },
   { label: "一键换皮闯关", value: "skinChallenge" },
   { label: "一键购买四圣碎片", value: "legion_storebuygoods" },
-  { label: "一键购买俱乐部白玉", value: "legionStoreBuyWhiteJade" },
   { label: "一键配置黑市采购清单", value: "store_syncpurchaseconfig" },
   { label: "一键黑市采购", value: "store_purchase" },
   { label: "免费领取珍宝阁", value: "collection_claimfreereward" },
