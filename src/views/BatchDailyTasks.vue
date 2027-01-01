@@ -1560,19 +1560,41 @@
             style="margin-bottom: 12px"
           >
             开箱优先级: 木质宝箱(保留200个) → 青铜宝箱 → 黄金宝箱 → 铂金宝箱<br />
-            积分: 木质=1分, 青铜=10分, 黄金=20分, 铂金=50分
+            积分: 木质=1分, 青铜=10分, 黄金=20分, 铂金=50分<br />
+            本周活动周临时调整：木质宝箱每档 100 个，青铜/黄金/铂金每档 30 个
           </n-alert>
-          <div class="setting-item" v-if="helperType !== 'pointsBox'">
-            <label class="setting-label">{{
-              helperType === "recruit"
-                ? "招募数量（30的倍数）"
-                : "消耗数量（10的倍数）"
-            }}</label>
+          <div class="setting-item" v-if="helperType === 'recruit'">
+            <label class="setting-label">招募数量（30的倍数）</label>
+            <n-input-number
+              v-model:value="helperSettings.recruitCount"
+              :min="30"
+              :max="10000"
+              :step="30"
+              size="small"
+            />
+          </div>
+          <div class="setting-item" v-else-if="helperType === 'box'">
+            <label class="setting-label"
+              >开箱数量（{{ helperBoxStep }}的倍数）</label
+            >
+            <n-input-number
+              v-model:value="helperSettings.boxCount"
+              :min="helperBoxStep"
+              :max="10000"
+              :step="helperBoxStep"
+              size="small"
+            />
+          </div>
+          <div
+            class="setting-item"
+            v-else-if="helperType !== 'pointsBox'"
+          >
+            <label class="setting-label">消耗数量（10的倍数）</label>
             <n-input-number
               v-model:value="helperSettings.count"
-              :min="helperType === 'recruit' ? 30 : 10"
+              :min="10"
               :max="10000"
-              :step="helperType === 'recruit' ? 30 : 10"
+              :step="10"
               size="small"
             />
           </div>
@@ -2164,12 +2186,14 @@
                   align-items: center;
                 "
               >
-                <label class="setting-label">开箱数量(10倍)</label>
+                <label class="setting-label"
+                  >开箱数量({{ batchBoxStep }}倍)</label
+                >
                 <n-input-number
                   v-model:value="batchSettings.boxCount"
-                  :min="10"
+                  :min="batchBoxStep"
                   :max="10000"
-                  :step="10"
+                  :step="batchBoxStep"
                   size="small"
                   style="width: 100px"
                 />
@@ -3620,10 +3644,28 @@ const helperType = ref("box"); // 'box' | 'fish' | 'recruit'
 const helperSettings = reactive({
   boxType: 2001,
   fishType: 1,
-  // 90 同时是 10 和 30 的整数倍（招募批量本周临时为 30）
-  count: 90,
+  // 开箱数量：木质宝箱 100 的倍数、青铜/黄金/铂金 30 的倍数（本周活动周临时）
+  boxCount: 100,
+  // 钓鱼数量，10 的倍数
+  count: 100,
+  // 招募数量：30 的倍数（本周活动周临时批量 30，活动结束可改回 10）
+  recruitCount: 90,
   targetPoints: 1000,
 });
+
+// 开箱每档数量：木质宝箱 100，青铜/黄金/铂金 30（本周活动周临时调整）
+const helperBoxStep = computed(() =>
+  Number(helperSettings.boxType) === 2001 ? 100 : 30,
+);
+// 切换宝箱类型后把开箱数量对齐到对应档位，避免一打开就触发校验
+watch(
+  () => helperSettings.boxType,
+  () => {
+    const step = helperBoxStep.value;
+    const count = Number(helperSettings.boxCount) || step;
+    helperSettings.boxCount = Math.max(step, Math.round(count / step) * step);
+  },
+);
 
 const helperModalTitle = computed(() => {
   const titles = {
@@ -3656,6 +3698,7 @@ const blackMarketItemOptions = blackMarketItemCatalog.map((item) => ({
 const batchSettings = reactive({
   dreamPurchaseList: defaultDreamPurchaseList,
   blackMarketPurchaseList: createDefaultBlackMarketPurchaseList(),
+  // 开箱数量：木质宝箱 100 的倍数、青铜/黄金/铂金 30 的倍数（本周活动周临时）
   boxCount: 100,
   fishCount: 100,
   recruitCount: 90,
@@ -3683,6 +3726,20 @@ const batchSettings = reactive({
   enableRefresh: false,
   refreshInterval: 360, // 分钟
 });
+
+// 定时任务默认宝箱每档数量：木质 100，其余 30
+const batchBoxStep = computed(() =>
+  Number(batchSettings.defaultBoxType) === 2001 ? 100 : 30,
+);
+// 切换默认宝箱类型后把开箱数量对齐到对应档位
+watch(
+  () => batchSettings.defaultBoxType,
+  () => {
+    const step = batchBoxStep.value;
+    const count = Number(batchSettings.boxCount) || step;
+    batchSettings.boxCount = Math.max(step, Math.round(count / step) * step);
+  },
+);
 
 // Load batch settings from localStorage
 const loadBatchSettings = () => {
@@ -5196,8 +5253,18 @@ const confirmLegacyGift = async () => {
 const executeHelper = () => {
   if (helperType.value === "recruit") {
     // 本周活动周：单次招募批量临时由 10 调整为 30
-    if (helperSettings.count % 30 !== 0 || helperSettings.count < 30) {
+    if (
+      helperSettings.recruitCount % 30 !== 0 ||
+      helperSettings.recruitCount < 30
+    ) {
       message.warning("招募数量必须是30的整数倍，最小为30");
+      return;
+    }
+  } else if (helperType.value === "box") {
+    // 本周活动周：木质宝箱 100 个一档，青铜/黄金/铂金 30 个一档
+    const step = helperBoxStep.value;
+    if (helperSettings.boxCount % step !== 0 || helperSettings.boxCount < step) {
+      message.warning(`开箱数量必须是${step}的整数倍，最小为${step}`);
       return;
     }
   } else if (helperType.value !== "pointsBox") {

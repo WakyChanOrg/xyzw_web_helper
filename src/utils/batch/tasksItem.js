@@ -8,6 +8,25 @@ import { runStarAction, starEstMs } from "@/utils/starRateLimit";
  */
 const RECRUIT_BATCH_SIZE = 30;
 
+/** 招募请求间隔下限：实测 300ms 连发会立刻触发 400312「操作太快」 */
+const RECRUIT_ACTION_DELAY_MS = 1200;
+
+/** 招募被限频（400312/400340/200400）时的最大重试次数与退避基数（线性放大） */
+const RECRUIT_RATE_MAX_RETRY = 4;
+const RECRUIT_RATE_RETRY_DELAY_MS = 1500;
+
+/**
+ * 单次开箱批量：本周为活动周，系统临时调整——木质宝箱(2001) 100，
+ * 青铜(2002)/黄金(2003)/铂金(2004) 30（活动结束后改回 10 即可）
+ */
+const WOODEN_BOX_BATCH_SIZE = 100;
+const BOX_BATCH_SIZE = 30;
+
+/** 开箱请求间隔下限与限频重试（与招募同策略） */
+const BOX_ACTION_DELAY_MS = 1200;
+const BOX_RATE_MAX_RETRY = 4;
+const BOX_RATE_RETRY_DELAY_MS = 1500;
+
 /**
  * 开箱、钓鱼、招募类任务
  * 包含: batchOpenBox, batchClaimBoxPointReward, batchFish, batchRecruit
@@ -1645,11 +1664,14 @@ export function createTasksItem(deps) {
     const boxType = isScheduledTask
       ? batchSettings.defaultBoxType
       : helperSettings.boxType;
+    // 木质宝箱 100 个一档，其余宝箱 30 个一档
+    const boxStep =
+      Number(boxType) === 2001 ? WOODEN_BOX_BATCH_SIZE : BOX_BATCH_SIZE;
     const totalCount = isScheduledTask
       ? batchSettings.boxCount
-      : helperSettings.count;
-    const batches = Math.floor(totalCount / 10);
-    const remainder = totalCount % 10;
+      : (helperSettings.boxCount ?? helperSettings.count);
+    const batches = Math.floor(totalCount / boxStep);
+    const remainder = totalCount % boxStep;
 
     selectedTokens.value.forEach((id) => {
       tokenStatus.value[id] = "waiting";
@@ -1661,6 +1683,40 @@ export function createTasksItem(deps) {
       tokenStatus.value[tokenId] = "running";
 
       const token = tokens.value.find((t) => t.id === tokenId);
+
+      /** 是否真正占用连接槽位（由 ensureConnection 回调告知），决定 finally 里是否归还 */
+      let ownsSlot = false;
+
+      /**
+       * 发送一条开箱相关命令，遇到限频（400312/400340/200400 操作太快）时退避重试；
+       * 非限频错误（如 400010 物品不足）立即抛出。
+       */
+      const sendOpenBoxCmd = async (cmd, params) => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await tokenStore.sendMessageWithPromise(
+              tokenId,
+              cmd,
+              params,
+              5000,
+            );
+          } catch (error) {
+            if (
+              attempt >= BOX_RATE_MAX_RETRY ||
+              !isRateLimitError(error)
+            ) {
+              throw error;
+            }
+            const waitMs = BOX_RATE_RETRY_DELAY_MS * (attempt + 1);
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 开箱触发限频（${error.message}），${(waitMs / 1000).toFixed(1)}s 后重试 (${attempt + 1}/${BOX_RATE_MAX_RETRY})`,
+              type: "warning",
+            });
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+        }
+      };
 
       try {
         addLog({
@@ -1674,41 +1730,46 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         for (let i = 0; i < batches && !shouldStop.value; i++) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "item_openbox",
-            { itemId: boxType, number: 10 },
-            5000,
-          );
+          await sendOpenBoxCmd("item_openbox", {
+            itemId: boxType,
+            number: boxStep,
+          });
           addLog({
             time: new Date().toLocaleTimeString(),
-            message: `${token.name} 开箱进度: ${(i + 1) * 10}/${totalCount}`,
+            message: `${token.name} 开箱进度: ${(i + 1) * boxStep}/${totalCount}`,
             type: "info",
           });
-          await new Promise((r) => setTimeout(r, delayConfig.action));
+          await new Promise((r) =>
+            setTimeout(
+              r,
+              Math.max(delayConfig.action || 0, BOX_ACTION_DELAY_MS),
+            ),
+          );
         }
 
         if (remainder > 0 && !shouldStop.value) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "item_openbox",
-            { itemId: boxType, number: remainder },
-            5000,
-          );
+          await sendOpenBoxCmd("item_openbox", {
+            itemId: boxType,
+            number: remainder,
+          });
           addLog({
             time: new Date().toLocaleTimeString(),
             message: `${token.name} 开箱进度: ${totalCount}/${totalCount}`,
             type: "info",
           });
         }
-        await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "item_batchclaimboxpointreward",
+        await sendOpenBoxCmd("item_batchclaimboxpointreward", {});
+        await new Promise((r) =>
+          setTimeout(
+            r,
+            Math.max(delayConfig.action || 0, BOX_ACTION_DELAY_MS),
+          ),
         );
-        await new Promise((r) => setTimeout(r, delayConfig.action));
         await tokenStore.sendMessage(tokenId, "role_getroleinfo");
         tokenStatus.value[tokenId] = "completed";
         addLog({
@@ -1725,11 +1786,19 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        // 只有真正占用过连接槽位才关闭连接并归还，避免把别的任务槽位减掉
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
+          message: ownsSlot
+            ? `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`
+            : `${token.name} 复用已有连接，未占用新槽位  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
           type: "info",
         });
       }
@@ -1980,7 +2049,7 @@ export function createTasksItem(deps) {
 
     const totalCount = isScheduledTask
       ? batchSettings.recruitCount
-      : helperSettings.count;
+      : (helperSettings.recruitCount ?? helperSettings.count);
     const batches = Math.floor(totalCount / RECRUIT_BATCH_SIZE);
     const remainder = totalCount % RECRUIT_BATCH_SIZE;
 
@@ -1995,6 +2064,40 @@ export function createTasksItem(deps) {
 
       const token = tokens.value.find((t) => t.id === tokenId);
 
+      /** 是否真正占用连接槽位（由 ensureConnection 回调告知），决定 finally 里是否归还 */
+      let ownsSlot = false;
+
+      /**
+       * 发送一次招募，遇到限频（400312/400340/200400 操作太快）时退避重试；
+       * 非限频错误（如 400010 物品不足）立即抛出。
+       */
+      const sendRecruit = async (amount) => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await tokenStore.sendMessageWithPromise(
+              tokenId,
+              "hero_recruit",
+              { recruitType: 1, recruitNumber: amount },
+              5000,
+            );
+          } catch (error) {
+            if (
+              attempt >= RECRUIT_RATE_MAX_RETRY ||
+              !isRateLimitError(error)
+            ) {
+              throw error;
+            }
+            const waitMs = RECRUIT_RATE_RETRY_DELAY_MS * (attempt + 1);
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 招募触发限频（${error.message}），${(waitMs / 1000).toFixed(1)}s 后重试 (${attempt + 1}/${RECRUIT_RATE_MAX_RETRY})`,
+              type: "warning",
+            });
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+        }
+      };
+
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
@@ -2007,30 +2110,27 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
         for (let i = 0; i < batches && !shouldStop.value; i++) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "hero_recruit",
-            { recruitType: 1, recruitNumber: RECRUIT_BATCH_SIZE },
-            5000,
-          );
+          await sendRecruit(RECRUIT_BATCH_SIZE);
           addLog({
             time: new Date().toLocaleTimeString(),
             message: `招募进度: ${(i + 1) * RECRUIT_BATCH_SIZE}/${totalCount}`,
             type: "info",
           });
-          await new Promise((r) => setTimeout(r, delayConfig.action));
+          await new Promise((r) =>
+            setTimeout(
+              r,
+              Math.max(delayConfig.action || 0, RECRUIT_ACTION_DELAY_MS),
+            ),
+          );
         }
 
         if (remainder > 0 && !shouldStop.value) {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "hero_recruit",
-            { recruitType: 1, recruitNumber: remainder },
-            5000,
-          );
+          await sendRecruit(remainder);
           addLog({
             time: new Date().toLocaleTimeString(),
             message: `招募进度: ${totalCount}/${totalCount}`,
@@ -2054,11 +2154,19 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        // 只有真正占用过连接槽位才关闭连接并归还，避免把别的任务槽位减掉
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
+          message: ownsSlot
+            ? `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`
+            : `${token.name} 复用已有连接，未占用新槽位  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
           type: "info",
         });
       }
@@ -2098,6 +2206,34 @@ export function createTasksItem(deps) {
       tokenStatus.value[tokenId] = "running";
       const token = tokens.value.find((t) => t.id === tokenId);
 
+      /** 是否真正占用连接槽位（由 ensureConnection 回调告知），决定 finally 里是否归还 */
+      let ownsSlot = false;
+
+      /** 发送一条开箱相关命令，限频（400312/400340/200400）时退避重试，其它错误立即抛出 */
+      const sendOpenBoxCmd = async (cmd, params) => {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            return await tokenStore.sendMessageWithPromise(
+              tokenId,
+              cmd,
+              params,
+              5000,
+            );
+          } catch (error) {
+            if (attempt >= BOX_RATE_MAX_RETRY || !isRateLimitError(error)) {
+              throw error;
+            }
+            const waitMs = BOX_RATE_RETRY_DELAY_MS * (attempt + 1);
+            addLog({
+              time: new Date().toLocaleTimeString(),
+              message: `${token.name} 按积分开箱触发限频（${error.message}），${(waitMs / 1000).toFixed(1)}s 后重试 (${attempt + 1}/${BOX_RATE_MAX_RETRY})`,
+              type: "warning",
+            });
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+        }
+      };
+
       try {
         addLog({
           time: new Date().toLocaleTimeString(),
@@ -2110,14 +2246,11 @@ export function createTasksItem(deps) {
           type: "info",
         });
 
-        await ensureConnection(tokenId);
+        await ensureConnection(tokenId, 2, (owned) => {
+          ownsSlot = owned;
+        });
 
-        const roleInfoRes = await tokenStore.sendMessageWithPromise(
-          tokenId,
-          "role_getroleinfo",
-          {},
-          5000,
-        );
+        const roleInfoRes = await sendOpenBoxCmd("role_getroleinfo", {});
         const role = roleInfoRes?.role || roleInfoRes?.data?.role || {};
         const items = role.items || {};
 
@@ -2155,16 +2288,22 @@ export function createTasksItem(deps) {
         let remainingPoints = targetPoints;
 
         const woodenAvailable = boxInventory[2001] - 200;
-        if (woodenAvailable >= 10) {
+        if (woodenAvailable >= WOODEN_BOX_BATCH_SIZE) {
           const woodenPoints = woodenAvailable * 1;
           const pointsNeeded = Math.min(woodenPoints, remainingPoints);
           let woodenToOpen = Math.min(pointsNeeded, woodenAvailable);
-          woodenToOpen = Math.floor(woodenToOpen / 10) * 10;
-          if (woodenToOpen === 0 && woodenAvailable >= 10 && pointsNeeded > 0) {
-            woodenToOpen = 10;
+          woodenToOpen =
+            Math.floor(woodenToOpen / WOODEN_BOX_BATCH_SIZE) *
+            WOODEN_BOX_BATCH_SIZE;
+          if (
+            woodenToOpen === 0 &&
+            woodenAvailable >= WOODEN_BOX_BATCH_SIZE &&
+            pointsNeeded > 0
+          ) {
+            woodenToOpen = WOODEN_BOX_BATCH_SIZE;
           }
 
-          if (woodenToOpen >= 10) {
+          if (woodenToOpen >= WOODEN_BOX_BATCH_SIZE) {
             boxToOpen[2001] = woodenToOpen;
             remainingPoints -= woodenToOpen * 1;
             addLog({
@@ -2176,19 +2315,31 @@ export function createTasksItem(deps) {
         }
 
         if (remainingPoints > 0) {
-          const bronzeAvailable = Math.floor(boxInventory[2002] / 10) * 10;
-          const goldAvailable = Math.floor(boxInventory[2003] / 10) * 10;
-          const platinumAvailable = Math.floor(boxInventory[2004] / 10) * 10;
-          const woodenTotal = Math.floor(boxInventory[2001] / 10) * 10;
+          const bronzeAvailable =
+            Math.floor(boxInventory[2002] / BOX_BATCH_SIZE) * BOX_BATCH_SIZE;
+          const goldAvailable =
+            Math.floor(boxInventory[2003] / BOX_BATCH_SIZE) * BOX_BATCH_SIZE;
+          const platinumAvailable =
+            Math.floor(boxInventory[2004] / BOX_BATCH_SIZE) * BOX_BATCH_SIZE;
+          // 木质补差同样要保留 200 个底仓，且每档为 100 的整数倍
+          const woodenReserveAvailable = Math.max(0, woodenAvailable);
 
           let bestResult = null;
           let minWaste = Infinity;
 
-          for (let bronze = 0; bronze <= bronzeAvailable; bronze += 10) {
+          for (
+            let bronze = 0;
+            bronze <= bronzeAvailable;
+            bronze += BOX_BATCH_SIZE
+          ) {
             const bronzePoints = bronze * 10;
             if (bronzePoints > remainingPoints) break;
 
-            for (let gold = 0; gold <= goldAvailable; gold += 10) {
+            for (
+              let gold = 0;
+              gold <= goldAvailable;
+              gold += BOX_BATCH_SIZE
+            ) {
               const goldPoints = gold * 20;
               if (bronzePoints + goldPoints > remainingPoints) break;
 
@@ -2198,7 +2349,7 @@ export function createTasksItem(deps) {
               for (
                 let platinum = 0;
                 platinum <= platinumAvailable;
-                platinum += 10
+                platinum += BOX_BATCH_SIZE
               ) {
                 const platinumPoints = platinum * 50;
                 if (platinumPoints > afterBronzeGold) break;
@@ -2207,8 +2358,10 @@ export function createTasksItem(deps) {
 
                 let wooden = 0;
                 if (afterPlatinum > 0) {
-                  wooden = Math.ceil(afterPlatinum / 10) * 10;
-                  if (wooden > woodenTotal || wooden > 100) continue;
+                  wooden =
+                    Math.ceil(afterPlatinum / WOODEN_BOX_BATCH_SIZE) *
+                    WOODEN_BOX_BATCH_SIZE;
+                  if (wooden > woodenReserveAvailable || wooden > 100) continue;
                 }
 
                 const totalPoints =
@@ -2269,8 +2422,11 @@ export function createTasksItem(deps) {
           const count = boxToOpen[box.id] || 0;
           if (count <= 0) continue;
 
-          const batches = Math.floor(count / 10);
-          const remainder = count % 10;
+          // 木质宝箱 100 个一档，其余宝箱 30 个一档
+          const step =
+            Number(box.id) === 2001 ? WOODEN_BOX_BATCH_SIZE : BOX_BATCH_SIZE;
+          const batches = Math.floor(count / step);
+          const remainder = count % step;
 
           addLog({
             time: new Date().toLocaleTimeString(),
@@ -2279,27 +2435,28 @@ export function createTasksItem(deps) {
           });
 
           for (let i = 0; i < batches && !shouldStop.value; i++) {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "item_openbox",
-              { itemId: box.id, number: 10 },
-              5000,
-            );
+            await sendOpenBoxCmd("item_openbox", {
+              itemId: box.id,
+              number: step,
+            });
             addLog({
               time: new Date().toLocaleTimeString(),
-              message: `${token.name} ${box.name} 开箱进度: ${(i + 1) * 10}/${count}`,
+              message: `${token.name} ${box.name} 开箱进度: ${(i + 1) * step}/${count}`,
               type: "info",
             });
-            await new Promise((r) => setTimeout(r, delayConfig.action));
+            await new Promise((r) =>
+              setTimeout(
+                r,
+                Math.max(delayConfig.action || 0, BOX_ACTION_DELAY_MS),
+              ),
+            );
           }
 
           if (remainder > 0 && !shouldStop.value) {
-            await tokenStore.sendMessageWithPromise(
-              tokenId,
-              "item_openbox",
-              { itemId: box.id, number: remainder },
-              5000,
-            );
+            await sendOpenBoxCmd("item_openbox", {
+              itemId: box.id,
+              number: remainder,
+            });
             addLog({
               time: new Date().toLocaleTimeString(),
               message: `${token.name} ${box.name} 开箱进度: ${count}/${count}`,
@@ -2324,11 +2481,19 @@ export function createTasksItem(deps) {
           type: "error",
         });
       } finally {
-        tokenStore.closeWebSocketConnection(tokenId);
-        releaseConnectionSlot();
+        // 只有真正占用过连接槽位才关闭连接并归还，避免把别的任务槽位减掉
+        if (ownsSlot) {
+          try {
+            tokenStore.closeWebSocketConnection(tokenId);
+          } finally {
+            releaseConnectionSlot();
+          }
+        }
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
+          message: ownsSlot
+            ? `${token.name} 连接已关闭  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`
+            : `${token.name} 复用已有连接，未占用新槽位  (队列: ${connectionQueue.active}/${batchSettings.maxActive})`,
           type: "info",
         });
       }
