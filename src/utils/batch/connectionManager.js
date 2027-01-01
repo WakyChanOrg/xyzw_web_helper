@@ -2,6 +2,8 @@
  * WebSocket连接管理器
  */
 
+import { MONTHLY_EARLY_DAYS } from "./constants.js";
+
 // 全局连接队列控制 - 限制并发连接数
 export const connectionQueue = { active: 0 };
 
@@ -236,17 +238,30 @@ export const isTodayAvailable = (lastTimeSec) => {
 
 /**
  * 计算月度任务进度
+ * 将整月目标压缩到前 (当月天数 - MONTHLY_EARLY_DAYS) 天内推进完成，
+ * 最后 MONTHLY_EARLY_DAYS 天为缓冲期（进度恒为 1，按满额计算）。
+ * @param {Date} now - 当前时间
  * @returns {number} - 进度百分比（0-1）
  */
-export const calculateMonthProgress = () => {
-  const now = new Date();
+export const calculateMonthProgress = (now = new Date()) => {
   const daysInMonth = new Date(
     now.getFullYear(),
     now.getMonth() + 1,
     0,
   ).getDate();
+  const effectiveDays = Math.max(1, daysInMonth - MONTHLY_EARLY_DAYS);
   const dayOfMonth = now.getDate();
-  return Math.min(1, Math.max(0, dayOfMonth / daysInMonth));
+  return Math.min(1, Math.max(0, dayOfMonth / effectiveDays));
+};
+
+/**
+ * 计算月度任务当前应完成的目标值
+ * @param {number} target - 月度总目标
+ * @param {Date} now - 当前时间
+ * @returns {number} - 当前应完成的次数
+ */
+export const calculateMonthTarget = (target, now = new Date()) => {
+  return Math.min(target, Math.ceil(calculateMonthProgress(now) * target));
 };
 
 /**

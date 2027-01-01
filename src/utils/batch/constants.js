@@ -113,6 +113,9 @@ export const availableTasks = [
 export const FISH_TARGET = 320;
 export const ARENA_TARGET = 240;
 
+// 月度任务提前完成天数：将整月目标压缩到前 (当月天数 - 该值) 天内完成，最后 N 天作为缓冲期
+export const MONTHLY_EARLY_DAYS = 5;
+
 // 任务表列配置
 export const taskColumns = [
   { title: "任务名称", key: "name", width: 150 },

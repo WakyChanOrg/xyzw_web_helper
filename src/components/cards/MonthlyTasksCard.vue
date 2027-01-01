@@ -74,9 +74,9 @@
         </n-button-group>
       </div>
       <p class="description muted">
-        补齐规则：让“当前天数比例”和“完成比例”一致；若无剩余天数则按满额（{{
-          FISH_TARGET
-        }}/{{ ARENA_TARGET }}）计算。
+        补齐规则：整月目标（{{ FISH_TARGET }}/{{ ARENA_TARGET }}）压缩到前「当月天数
+        - {{ MONTHLY_EARLY_DAYS }}」天内均匀推进，最后 {{ MONTHLY_EARLY_DAYS }}
+        天为缓冲期，进入缓冲期后按满额补齐。
       </p>
     </template>
   </MyCard>
@@ -86,6 +86,7 @@
 import { useMessage } from "naive-ui";
 import { computed, onMounted, ref, watch } from "vue";
 import { useTokenStore } from "@/stores/tokenStore";
+import { MONTHLY_EARLY_DAYS, calculateMonthProgress } from "@/utils/batch";
 import MyCard from "../Common/MyCard.vue";
 
 const tokenStore = useTokenStore();
@@ -107,9 +108,7 @@ const daysInMonth = new Date(
 ).getDate();
 const dayOfMonth = now.getDate();
 const remainingDays = computed(() => Math.max(0, daysInMonth - dayOfMonth));
-const monthProgress = computed(() =>
-  Math.min(1, Math.max(0, dayOfMonth / daysInMonth)),
-);
+const monthProgress = computed(() => calculateMonthProgress());
 
 const myMonthInfo = computed(() => monthActivity.value?.myMonthInfo || {});
 const myArenaInfo = computed(() => monthActivity.value?.myArenaInfo || {});
@@ -124,14 +123,10 @@ const arenaPercent = computed(() =>
 );
 
 const fishShouldBe = computed(() =>
-  remainingDays.value === 0
-    ? FISH_TARGET
-    : Math.min(FISH_TARGET, Math.ceil(monthProgress.value * FISH_TARGET)),
+  Math.min(FISH_TARGET, Math.ceil(monthProgress.value * FISH_TARGET)),
 );
 const arenaShouldBe = computed(() =>
-  remainingDays.value === 0
-    ? ARENA_TARGET
-    : Math.min(ARENA_TARGET, Math.ceil(monthProgress.value * ARENA_TARGET)),
+  Math.min(ARENA_TARGET, Math.ceil(monthProgress.value * ARENA_TARGET)),
 );
 
 const fishMoreOptions = [{ label: "一键完成", key: "complete-fish" }];

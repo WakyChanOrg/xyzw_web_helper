@@ -3,7 +3,11 @@
  * 包含: batcharenafight, batchTopUpFish, batchTopUpArena
  */
 
-import { ARENA_TARGET, FISH_TARGET } from "./constants.js";
+import {
+  ARENA_TARGET,
+  FISH_TARGET,
+  MONTHLY_EARLY_DAYS,
+} from "./constants.js";
 
 /**
  * 创建竞技场、补齐类任务执行器
@@ -270,22 +274,14 @@ export function createTasksArena(deps) {
         const fishNum = Number(myMonthInfo?.["2"]?.num || 0);
 
         const monthProgress = calculateMonthProgress();
-        const now = new Date();
-        const daysInMonth = new Date(
-          now.getFullYear(),
-          now.getMonth() + 1,
-          0,
-        ).getDate();
-        const dayOfMonth = now.getDate();
-        const remainingDays = Math.max(0, daysInMonth - dayOfMonth);
-        const shouldBe =
-          remainingDays === 0
-            ? FISH_TARGET
-            : Math.min(FISH_TARGET, Math.ceil(monthProgress * FISH_TARGET));
+        const shouldBe = Math.min(
+          FISH_TARGET,
+          Math.ceil(monthProgress * FISH_TARGET),
+        );
         const need = Math.max(0, shouldBe - fishNum);
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} 当前进度: ${fishNum}/${FISH_TARGET}，需要补齐: ${need}次`,
+          message: `${token.name} 当前进度: ${fishNum}/${FISH_TARGET}，阶段目标: ${shouldBe}（提前${MONTHLY_EARLY_DAYS}天分配完成），需要补齐: ${need}次`,
           type: "info",
         });
         if (need <= 0) {
@@ -642,22 +638,14 @@ export function createTasksArena(deps) {
         const arenaNum = Number(myArenaInfo?.num || 0);
 
         const monthProgress = calculateMonthProgress();
-        const now = new Date();
-        const daysInMonth = new Date(
-          now.getFullYear(),
-          now.getMonth() + 1,
-          0,
-        ).getDate();
-        const dayOfMonth = now.getDate();
-        const remainingDays = Math.max(0, daysInMonth - dayOfMonth);
-        const shouldBe =
-          remainingDays === 0
-            ? ARENA_TARGET
-            : Math.min(ARENA_TARGET, Math.ceil(monthProgress * ARENA_TARGET));
+        const shouldBe = Math.min(
+          ARENA_TARGET,
+          Math.ceil(monthProgress * ARENA_TARGET),
+        );
         const need = Math.max(0, shouldBe - arenaNum);
         addLog({
           time: new Date().toLocaleTimeString(),
-          message: `${token.name} 当前进度: ${arenaNum}/${ARENA_TARGET}，需要补齐: ${need}次`,
+          message: `${token.name} 当前进度: ${arenaNum}/${ARENA_TARGET}，阶段目标: ${shouldBe}（提前${MONTHLY_EARLY_DAYS}天分配完成），需要补齐: ${need}次`,
           type: "info",
         });
         if (need <= 0) {
