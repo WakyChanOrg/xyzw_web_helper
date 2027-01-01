@@ -1563,12 +1563,16 @@
             积分: 木质=1分, 青铜=10分, 黄金=20分, 铂金=50分
           </n-alert>
           <div class="setting-item" v-if="helperType !== 'pointsBox'">
-            <label class="setting-label">消耗数量（10的倍数）</label>
+            <label class="setting-label">{{
+              helperType === "recruit"
+                ? "招募数量（30的倍数）"
+                : "消耗数量（10的倍数）"
+            }}</label>
             <n-input-number
               v-model:value="helperSettings.count"
-              :min="10"
+              :min="helperType === 'recruit' ? 30 : 10"
               :max="10000"
-              :step="10"
+              :step="helperType === 'recruit' ? 30 : 10"
               size="small"
             />
           </div>
@@ -2196,12 +2200,12 @@
                   align-items: center;
                 "
               >
-                <label class="setting-label">招募数量(10倍)</label>
+                <label class="setting-label">招募数量(30倍)</label>
                 <n-input-number
                   v-model:value="batchSettings.recruitCount"
-                  :min="10"
+                  :min="30"
                   :max="10000"
-                  :step="10"
+                  :step="30"
                   size="small"
                   style="width: 100px"
                 />
@@ -3616,7 +3620,8 @@ const helperType = ref("box"); // 'box' | 'fish' | 'recruit'
 const helperSettings = reactive({
   boxType: 2001,
   fishType: 1,
-  count: 100,
+  // 90 同时是 10 和 30 的整数倍（招募批量本周临时为 30）
+  count: 90,
   targetPoints: 1000,
 });
 
@@ -3653,7 +3658,7 @@ const batchSettings = reactive({
   blackMarketPurchaseList: createDefaultBlackMarketPurchaseList(),
   boxCount: 100,
   fishCount: 100,
-  recruitCount: 100,
+  recruitCount: 90,
   cdkCodes: "",
   cdkPlatformType: "h5",
   defaultBoxType: 2001,
@@ -5189,7 +5194,13 @@ const confirmLegacyGift = async () => {
 };
 
 const executeHelper = () => {
-  if (helperType.value !== "pointsBox") {
+  if (helperType.value === "recruit") {
+    // 本周活动周：单次招募批量临时由 10 调整为 30
+    if (helperSettings.count % 30 !== 0 || helperSettings.count < 30) {
+      message.warning("招募数量必须是30的整数倍，最小为30");
+      return;
+    }
+  } else if (helperType.value !== "pointsBox") {
     if (helperSettings.count % 10 !== 0 || helperSettings.count < 10) {
       message.warning("消耗数量必须是10的整数倍，最小为10");
       return;

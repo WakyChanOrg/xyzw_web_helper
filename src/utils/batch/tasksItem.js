@@ -3,6 +3,12 @@ import { PEACH_TASKS } from "@/utils/PeachTaskIds";
 import { runStarAction, starEstMs } from "@/utils/starRateLimit";
 
 /**
+ * 单次招募批量：本周为活动周，系统临时由 10 调整为 30
+ * （活动结束后改回 10 即可）
+ */
+const RECRUIT_BATCH_SIZE = 30;
+
+/**
  * 开箱、钓鱼、招募类任务
  * 包含: batchOpenBox, batchClaimBoxPointReward, batchFish, batchRecruit
  */
@@ -1975,8 +1981,8 @@ export function createTasksItem(deps) {
     const totalCount = isScheduledTask
       ? batchSettings.recruitCount
       : helperSettings.count;
-    const batches = Math.floor(totalCount / 10);
-    const remainder = totalCount % 10;
+    const batches = Math.floor(totalCount / RECRUIT_BATCH_SIZE);
+    const remainder = totalCount % RECRUIT_BATCH_SIZE;
 
     selectedTokens.value.forEach((id) => {
       tokenStatus.value[id] = "waiting";
@@ -2007,12 +2013,12 @@ export function createTasksItem(deps) {
           await tokenStore.sendMessageWithPromise(
             tokenId,
             "hero_recruit",
-            { recruitType: 1, recruitNumber: 10 },
+            { recruitType: 1, recruitNumber: RECRUIT_BATCH_SIZE },
             5000,
           );
           addLog({
             time: new Date().toLocaleTimeString(),
-            message: `招募进度: ${(i + 1) * 10}/${totalCount}`,
+            message: `招募进度: ${(i + 1) * RECRUIT_BATCH_SIZE}/${totalCount}`,
             type: "info",
           });
           await new Promise((r) => setTimeout(r, delayConfig.action));

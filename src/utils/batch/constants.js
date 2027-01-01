@@ -168,7 +168,7 @@ export const defaultSettings = {
 export const defaultBatchSettings = {
   boxCount: 100,
   fishCount: 100,
-  recruitCount: 100,
+  recruitCount: 90,
   defaultBoxType: 2001,
   defaultFishType: 1,
   receiverId: "",
